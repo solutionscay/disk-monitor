@@ -1,0 +1,939 @@
+use chrono::{DateTime, Local};
+use disk_monitor::config::{
+    AppConfig, WatchKind, WatchTarget, config_path, default_watch_targets,
+    detect_default_project_roots,
+};
+use disk_monitor::scanner::{
+    ScanOptions, ScanSnapshot, Severity, display_path, format_bytes, latest_snapshot_path,
+    load_latest_snapshot, run_scan_with_options, save_latest_snapshot,
+};
+use serde::Serialize;
+use std::env;
+use std::fs;
+use std::process;
+
+#[derive(Serialize)]
+struct CliReport {
+    source: &'static str,
+    configured: bool,
+    scanned_at: DateTime<Local>,
+    duration_ms: u128,
+    config_path: String,
+    project_roots: Vec<String>,
+    summary: CliSummary,
+    disks: Vec<CliDisk>,
+    targets: Vec<CliTarget>,
+}
+
+#[derive(Serialize)]
+struct CliSummary {
+    total_watched_bytes: u64,
+    total_watched_human: String,
+    active_alert_count: usize,
+    worst_severity: Severity,
+    over_threshold_target_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CliDisk {
+    name: String,
+    mount_point: String,
+    file_system: String,
+    total_bytes: u64,
+    total_human: String,
+    used_bytes: u64,
+    used_human: String,
+    available_bytes: u64,
+    available_human: String,
+    used_percent: f64,
+    severity: Severity,
+}
+
+#[derive(Serialize)]
+struct CliTarget {
+    id: String,
+    name: String,
+    category: String,
+    description: String,
+    enabled: bool,
+    total_bytes: u64,
+    total_human: String,
+    threshold_gb: f64,
+    threshold_bytes: u64,
+    severity: Severity,
+    match_count: usize,
+    hits: Vec<CliHit>,
+}
+
+#[derive(Serialize)]
+struct CliHit {
+    path: String,
+    display_path: String,
+    bytes: u64,
+    human: String,
+    modified_at: Option<DateTime<Local>>,
+    age_days: Option<i64>,
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        if args.is_empty() {
+            // Default command is `scan`.
+        } else {
+            print_help();
+            return;
+        }
+    }
+
+    let subcmd = args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .unwrap_or("scan");
+
+    let json = has_flag(&args, "--json") || has_flag(&args, "-j");
+
+    match subcmd {
+        "scan" => {
+            let alerts_only = has_flag(&args, "--alerts-only");
+            let include_disabled = has_flag(&args, "--all");
+            let limit = parse_usize_flag(&args, "--limit");
+            let configured = AppConfig::is_configured();
+            let config = AppConfig::load();
+            let snapshot = run_scan_with_options(
+                &config,
+                ScanOptions {
+                    max_hits_per_target: limit,
+                },
+            );
+            let _ = save_latest_snapshot(&snapshot);
+            emit_snapshot(
+                "live_scan",
+                configured,
+                &snapshot,
+                &config,
+                json,
+                alerts_only,
+                include_disabled,
+            );
+        }
+        "latest" => {
+            let alerts_only = has_flag(&args, "--alerts-only");
+            let include_disabled = has_flag(&args, "--all");
+            let limit = parse_usize_flag(&args, "--limit");
+            let configured = AppConfig::is_configured();
+            let config = AppConfig::load();
+            let (source, snapshot) = match load_latest_snapshot() {
+                Ok(snap) => ("cached_snapshot", snap),
+                Err(_) => {
+                    let snap = run_scan_with_options(
+                        &config,
+                        ScanOptions {
+                            max_hits_per_target: limit,
+                        },
+                    );
+                    let _ = save_latest_snapshot(&snap);
+                    ("live_scan_fallback", snap)
+                }
+            };
+            emit_snapshot(
+                source,
+                configured,
+                &snapshot,
+                &config,
+                json,
+                alerts_only,
+                include_disabled,
+            );
+        }
+        "targets" => {
+            let configured = AppConfig::is_configured();
+            let config = AppConfig::load();
+            if json {
+                let payload = serde_json::json!({
+                    "configured": configured,
+                    "config_path": config_path().display().to_string(),
+                    "latest_snapshot_path": latest_snapshot_path().display().to_string(),
+                    "disk_warn_percent": config.disk_warn_percent,
+                    "disk_critical_percent": config.disk_critical_percent,
+                    "project_roots": config.project_roots,
+                    "targets": config.targets,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                println!(
+                    "Config: {} ({})",
+                    display_path(&config_path()),
+                    if configured {
+                        "configured"
+                    } else {
+                        "unconfigured"
+                    }
+                );
+                println!("Project roots: {}", config.project_roots.join(", "));
+                println!(
+                    "Disk thresholds: warn {}% / critical {}%\n",
+                    config.disk_warn_percent, config.disk_critical_percent
+                );
+                if config.targets.is_empty() {
+                    println!("(no watch targets configured; run `disk-monitor-cli config status`)");
+                }
+                for t in &config.targets {
+                    let status = if t.enabled { "ON " } else { "OFF" };
+                    println!(
+                        "[{status}] {:<24} {:<16} > {:>4.1} GB  {}",
+                        t.name, t.category, t.threshold_gb, t.description
+                    );
+                }
+            }
+        }
+        "config" => {
+            let rest = &args[1..];
+            handle_config_cmd(rest, json);
+        }
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            print_help();
+            process::exit(2);
+        }
+    }
+}
+
+fn handle_config_cmd(args: &[String], json: bool) {
+    if args.is_empty() || args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        print_config_help();
+        return;
+    }
+
+    match args[0].as_str() {
+        "status" => {
+            let existing = AppConfig::load_existing();
+            let configured = existing.is_some();
+            let suggested_roots = detect_default_project_roots();
+            let presets = default_watch_targets();
+            if json {
+                let payload = serde_json::json!({
+                    "configured": configured,
+                    "config_path": config_path().display().to_string(),
+                    "config": existing,
+                    "suggested_project_roots": suggested_roots,
+                    "preset_targets": presets,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                println!("Config file: {}", display_path(&config_path()));
+                println!(
+                    "Status: {}",
+                    if configured {
+                        "configured"
+                    } else {
+                        "unconfigured (no config.toml yet)"
+                    }
+                );
+                if let Some(cfg) = &existing {
+                    println!(
+                        "Thresholds: warn {}% / critical {}% | scan every {}m | cooldown {}m",
+                        cfg.disk_warn_percent,
+                        cfg.disk_critical_percent,
+                        cfg.scan_interval_minutes,
+                        cfg.alert_cooldown_minutes
+                    );
+                    println!("Project roots: {}", cfg.project_roots.join(", "));
+                    println!(
+                        "Targets: {} configured ({} enabled)",
+                        cfg.targets.len(),
+                        cfg.targets.iter().filter(|t| t.enabled).count()
+                    );
+                } else {
+                    println!(
+                        "Suggested project roots: {}",
+                        if suggested_roots.is_empty() {
+                            "(none detected)".to_string()
+                        } else {
+                            suggested_roots.join(", ")
+                        }
+                    );
+                    println!("Available preset targets: {}", presets.len());
+                }
+            }
+        }
+        "show" => {
+            let existing = AppConfig::load_existing();
+            if json {
+                let payload = serde_json::json!({
+                    "configured": existing.is_some(),
+                    "config_path": config_path().display().to_string(),
+                    "config": existing,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else if let Some(cfg) = existing {
+                println!("{}", toml::to_string_pretty(&cfg).unwrap());
+            } else {
+                println!(
+                    "Unconfigured: {} does not exist yet.",
+                    display_path(&config_path())
+                );
+            }
+        }
+        "init" => {
+            let use_presets = has_flag(args, "--presets");
+            let detect_roots = has_flag(args, "--detect-roots");
+            let force = has_flag(args, "--force");
+
+            if AppConfig::is_configured() && !force {
+                die("Config already exists. Pass --force to overwrite or use `config set` / `config target` / `config root`.");
+            }
+
+            let cfg = if use_presets {
+                AppConfig::with_presets(detect_roots)
+            } else {
+                let mut c = AppConfig::default();
+                if detect_roots {
+                    c.project_roots = detect_default_project_roots();
+                }
+                c
+            };
+
+            save_or_die(&cfg);
+            emit_config_result("initialized", &cfg, json);
+        }
+        "reset" => {
+            let path = config_path();
+            if path.exists()
+                && let Err(e) = fs::remove_file(&path)
+            {
+                die(&format!("Failed to remove {}: {e}", path.display()));
+            }
+            if json {
+                let payload = serde_json::json!({
+                    "action": "reset",
+                    "configured": false,
+                    "config_path": path.display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                println!("Removed {} (now unconfigured).", display_path(&path));
+            }
+        }
+        "set" => {
+            let mut cfg = AppConfig::load();
+            let mut changed = false;
+
+            if let Some(v) = parse_u8_flag(args, "--disk-warn") {
+                if !(1..=99).contains(&v) {
+                    die("--disk-warn must be between 1 and 99");
+                }
+                cfg.disk_warn_percent = v;
+                changed = true;
+            }
+            if let Some(v) = parse_u8_flag(args, "--disk-critical") {
+                if !(1..=99).contains(&v) {
+                    die("--disk-critical must be between 1 and 99");
+                }
+                cfg.disk_critical_percent = v;
+                changed = true;
+            }
+            if cfg.disk_warn_percent >= cfg.disk_critical_percent {
+                die("--disk-warn must be less than --disk-critical");
+            }
+            if let Some(v) = parse_u64_flag(args, "--scan-interval") {
+                if v == 0 {
+                    die("--scan-interval must be >= 1 minute");
+                }
+                cfg.scan_interval_minutes = v;
+                changed = true;
+            }
+            if let Some(v) = parse_u64_flag(args, "--alert-cooldown") {
+                if v == 0 {
+                    die("--alert-cooldown must be >= 1 minute");
+                }
+                cfg.alert_cooldown_minutes = v;
+                changed = true;
+            }
+            if let Some(v) = parse_bool_flag(args, "--notifications") {
+                cfg.desktop_notifications = v;
+                changed = true;
+            }
+            if let Some(v) = parse_bool_flag(args, "--background") {
+                cfg.run_in_background = v;
+                changed = true;
+            }
+            if let Some(v) = parse_usize_flag(args, "--max-depth") {
+                if !(1..=20).contains(&v) {
+                    die("--max-depth must be between 1 and 20");
+                }
+                cfg.project_scan_max_depth = v;
+                changed = true;
+            }
+
+            if !changed {
+                die("No settings provided to `config set`. See `disk-monitor-cli config --help`.");
+            }
+
+            save_or_die(&cfg);
+            emit_config_result("updated", &cfg, json);
+        }
+        "root" => handle_root_cmd(&args[1..], json),
+        "target" => handle_target_cmd(&args[1..], json),
+        other => {
+            eprintln!("Unknown config subcommand: {other}");
+            print_config_help();
+            process::exit(2);
+        }
+    }
+}
+
+fn handle_root_cmd(args: &[String], json: bool) {
+    let action = args.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "list" => {
+            let cfg = AppConfig::load();
+            if json {
+                let payload = serde_json::json!({
+                    "configured": AppConfig::is_configured(),
+                    "project_roots": cfg.project_roots,
+                    "suggested_project_roots": detect_default_project_roots(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else if cfg.project_roots.is_empty() {
+                println!("(no project roots configured)");
+            } else {
+                for r in &cfg.project_roots {
+                    println!("{r}");
+                }
+            }
+        }
+        "add" => {
+            let path = positional_arg(args, 1)
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli config root add <path>"));
+            let mut cfg = AppConfig::load();
+            if !cfg.project_roots.contains(&path) {
+                cfg.project_roots.push(path);
+            }
+            save_or_die(&cfg);
+            emit_config_result("root_added", &cfg, json);
+        }
+        "remove" => {
+            let path = positional_arg(args, 1)
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli config root remove <path>"));
+            let mut cfg = AppConfig::load();
+            let before = cfg.project_roots.len();
+            cfg.project_roots.retain(|r| r != &path);
+            if cfg.project_roots.len() == before {
+                die(&format!("Project root not found: {path}"));
+            }
+            save_or_die(&cfg);
+            emit_config_result("root_removed", &cfg, json);
+        }
+        other => die(&format!(
+            "Unknown `config root` subcommand: {other} (expected list, add, remove)"
+        )),
+    }
+}
+
+fn handle_target_cmd(args: &[String], json: bool) {
+    let action = args.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "list" => {
+            let show_presets = has_flag(args, "--presets");
+            let targets = if show_presets {
+                default_watch_targets()
+            } else {
+                AppConfig::load().targets
+            };
+            if json {
+                let payload = serde_json::json!({
+                    "presets": show_presets,
+                    "targets": targets,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else if targets.is_empty() {
+                println!("(no targets configured; pass --presets to list built-in presets)");
+            } else {
+                for t in &targets {
+                    let status = if t.enabled { "ON " } else { "OFF" };
+                    println!(
+                        "[{status}] {:<22} {:<24} > {:>4.1} GB  {}",
+                        t.id, t.name, t.threshold_gb, t.description
+                    );
+                }
+            }
+        }
+        "add-preset" => {
+            let id = positional_arg(args, 1)
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli config target add-preset <id|all>"));
+            let presets = default_watch_targets();
+            let mut cfg = AppConfig::load();
+            if id == "all" {
+                for preset in presets {
+                    if !cfg.targets.iter().any(|t| t.id == preset.id) {
+                        cfg.targets.push(preset);
+                    }
+                }
+            } else {
+                let preset = presets
+                    .into_iter()
+                    .find(|t| t.id == id)
+                    .unwrap_or_else(|| die(&format!("Unknown preset target id: {id}")));
+                if let Some(existing) = cfg.targets.iter_mut().find(|t| t.id == preset.id) {
+                    *existing = preset;
+                } else {
+                    cfg.targets.push(preset);
+                }
+            }
+            save_or_die(&cfg);
+            emit_config_result("preset_added", &cfg, json);
+        }
+        "add" => {
+            let id = parse_string_flag(args, "--id")
+                .unwrap_or_else(|| die("--id is required for `config target add`"));
+            let name = parse_string_flag(args, "--name")
+                .unwrap_or_else(|| die("--name is required for `config target add`"));
+            let threshold_gb = parse_f64_flag(args, "--threshold-gb")
+                .unwrap_or_else(|| die("--threshold-gb is required for `config target add`"));
+            if threshold_gb <= 0.0 {
+                die("--threshold-gb must be > 0");
+            }
+            let paths = parse_multi_string_flag(args, "--path");
+            let patterns = parse_multi_string_flag(args, "--pattern");
+            if paths.is_empty() && patterns.is_empty() {
+                die("Provide at least one --path <dir> or --pattern <dir_name>");
+            }
+            if !paths.is_empty() && !patterns.is_empty() {
+                die("Use either --path or --pattern, not both");
+            }
+
+            let (default_cat, default_desc, kind) = if !paths.is_empty() {
+                (
+                    "Custom Path".to_string(),
+                    paths.join(", "),
+                    WatchKind::Paths { paths },
+                )
+            } else {
+                (
+                    "Custom Pattern".to_string(),
+                    format!("Matches {} under project roots", patterns.join(", ")),
+                    WatchKind::ProjectPattern {
+                        dir_names: patterns,
+                    },
+                )
+            };
+
+            let category = parse_string_flag(args, "--category").unwrap_or(default_cat);
+            let description = parse_string_flag(args, "--description").unwrap_or(default_desc);
+            let enabled = !has_flag(args, "--disabled");
+
+            let target = WatchTarget {
+                id: id.clone(),
+                name,
+                category,
+                description,
+                enabled,
+                threshold_gb,
+                builtin: false,
+                kind,
+            };
+
+            let mut cfg = AppConfig::load();
+            if let Some(existing) = cfg.targets.iter_mut().find(|t| t.id == id) {
+                *existing = target;
+            } else {
+                cfg.targets.push(target);
+            }
+            save_or_die(&cfg);
+            emit_config_result("target_added", &cfg, json);
+        }
+        "enable" | "disable" => {
+            let enable = action == "enable";
+            let id = positional_arg(args, 1)
+                .unwrap_or_else(|| die(&format!("Usage: disk-monitor-cli config target {action} <id>")));
+            let mut cfg = AppConfig::load();
+            let target = cfg
+                .targets
+                .iter_mut()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| die(&format!("Target not found: {id}")));
+            target.enabled = enable;
+            save_or_die(&cfg);
+            emit_config_result(if enable { "target_enabled" } else { "target_disabled" }, &cfg, json);
+        }
+        "threshold" => {
+            let id = positional_arg(args, 1)
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli config target threshold <id> <gb>"));
+            let gb_str = positional_arg(args, 2)
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli config target threshold <id> <gb>"));
+            let gb: f64 = gb_str
+                .parse()
+                .unwrap_or_else(|_| die(&format!("Invalid threshold GB: {gb_str}")));
+            if gb <= 0.0 {
+                die("Threshold GB must be > 0");
+            }
+            let mut cfg = AppConfig::load();
+            let target = cfg
+                .targets
+                .iter_mut()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| die(&format!("Target not found: {id}")));
+            target.threshold_gb = gb;
+            save_or_die(&cfg);
+            emit_config_result("target_threshold_updated", &cfg, json);
+        }
+        "remove" => {
+            let id = positional_arg(args, 1)
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli config target remove <id>"));
+            let mut cfg = AppConfig::load();
+            let before = cfg.targets.len();
+            cfg.targets.retain(|t| t.id != id);
+            if cfg.targets.len() == before {
+                die(&format!("Target not found: {id}"));
+            }
+            save_or_die(&cfg);
+            emit_config_result("target_removed", &cfg, json);
+        }
+        other => die(&format!(
+            "Unknown `config target` subcommand: {other} (expected list, add-preset, add, enable, disable, threshold, remove)"
+        )),
+    }
+}
+
+fn emit_config_result(action: &str, cfg: &AppConfig, json: bool) {
+    if json {
+        let payload = serde_json::json!({
+            "action": action,
+            "configured": true,
+            "config_path": config_path().display().to_string(),
+            "config": cfg,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        println!(
+            "Saved ({action}) -> {} ({} roots, {} targets)",
+            display_path(&config_path()),
+            cfg.project_roots.len(),
+            cfg.targets.len()
+        );
+    }
+}
+
+fn save_or_die(cfg: &AppConfig) {
+    if let Err(err) = cfg.save() {
+        die(&format!("Failed to save config: {err}"));
+    }
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("error: {msg}");
+    process::exit(1);
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn positional_arg(args: &[String], index: usize) -> Option<String> {
+    let mut pos = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if pos == index {
+            return Some(a.clone());
+        }
+        pos += 1;
+        i += 1;
+    }
+    None
+}
+
+fn parse_string_flag(args: &[String], flag: &str) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+        if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn parse_multi_string_flag(args: &[String], flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            if let Some(v) = iter.next() {
+                for part in v.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+        } else if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
+            for part in rest.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_usize_flag(args: &[String], flag: &str) -> Option<usize> {
+    parse_string_flag(args, flag).and_then(|v| v.parse::<usize>().ok())
+}
+
+fn parse_u8_flag(args: &[String], flag: &str) -> Option<u8> {
+    parse_string_flag(args, flag).and_then(|v| v.parse::<u8>().ok())
+}
+
+fn parse_u64_flag(args: &[String], flag: &str) -> Option<u64> {
+    parse_string_flag(args, flag).and_then(|v| v.parse::<u64>().ok())
+}
+
+fn parse_f64_flag(args: &[String], flag: &str) -> Option<f64> {
+    parse_string_flag(args, flag).and_then(|v| v.parse::<f64>().ok())
+}
+
+fn parse_bool_flag(args: &[String], flag: &str) -> Option<bool> {
+    parse_string_flag(args, flag).and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    })
+}
+
+fn emit_snapshot(
+    source: &'static str,
+    configured: bool,
+    snapshot: &ScanSnapshot,
+    config: &AppConfig,
+    json: bool,
+    alerts_only: bool,
+    include_disabled: bool,
+) {
+    let now = Local::now();
+    let disks: Vec<CliDisk> = snapshot
+        .disks
+        .iter()
+        .filter(|d| !alerts_only || d.severity != Severity::Ok)
+        .map(|d| CliDisk {
+            name: d.name.clone(),
+            mount_point: d.mount_point.clone(),
+            file_system: d.file_system.clone(),
+            total_bytes: d.total_bytes,
+            total_human: format_bytes(d.total_bytes),
+            used_bytes: d.used_bytes,
+            used_human: format_bytes(d.used_bytes),
+            available_bytes: d.available_bytes,
+            available_human: format_bytes(d.available_bytes),
+            used_percent: (d.used_percent * 10.0).round() / 10.0,
+            severity: d.severity,
+        })
+        .collect();
+
+    let targets: Vec<CliTarget> = snapshot
+        .targets
+        .iter()
+        .filter(|t| include_disabled || t.enabled)
+        .filter(|t| !alerts_only || t.severity != Severity::Ok)
+        .map(|t| CliTarget {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            category: t.category.clone(),
+            description: t.description.clone(),
+            enabled: t.enabled,
+            total_bytes: t.total_bytes,
+            total_human: format_bytes(t.total_bytes),
+            threshold_gb: t.threshold_gb,
+            threshold_bytes: t.threshold_bytes,
+            severity: t.severity,
+            match_count: t.match_count,
+            hits: t
+                .top_hits
+                .iter()
+                .map(|h| CliHit {
+                    path: h.path.display().to_string(),
+                    display_path: display_path(&h.path),
+                    bytes: h.bytes,
+                    human: format_bytes(h.bytes),
+                    modified_at: h.modified_at,
+                    age_days: h
+                        .modified_at
+                        .map(|m| now.signed_duration_since(m).num_days().max(0)),
+                })
+                .collect(),
+        })
+        .collect();
+
+    let over_threshold_target_ids: Vec<String> = snapshot
+        .targets
+        .iter()
+        .filter(|t| t.enabled && t.severity != Severity::Ok)
+        .map(|t| t.id.clone())
+        .collect();
+
+    let report = CliReport {
+        source,
+        configured,
+        scanned_at: snapshot.scanned_at,
+        duration_ms: snapshot.duration_ms,
+        config_path: config_path().display().to_string(),
+        project_roots: config.project_roots.clone(),
+        summary: CliSummary {
+            total_watched_bytes: snapshot.total_watched_bytes(),
+            total_watched_human: format_bytes(snapshot.total_watched_bytes()),
+            active_alert_count: snapshot.active_alert_count(),
+            worst_severity: snapshot.worst_severity(),
+            over_threshold_target_ids,
+        },
+        disks,
+        targets,
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        print_human_report(&report);
+    }
+}
+
+fn print_human_report(report: &CliReport) {
+    println!(
+        "Disk Monitor ({}) — scanned {} ({} ms) | alerts: {} | watched total: {}{}",
+        report.source,
+        report.scanned_at.format("%Y-%m-%d %H:%M:%S"),
+        report.duration_ms,
+        report.summary.active_alert_count,
+        report.summary.total_watched_human,
+        if report.configured {
+            ""
+        } else {
+            " [UNCONFIGURED]"
+        }
+    );
+
+    println!("\nMOUNTED DISKS");
+    for d in &report.disks {
+        println!(
+            "  [{:<8}] {:<24} {:>5.1}%  {:>9} used / {:>9} total ({:>9} free)  {}",
+            sev_str(d.severity),
+            d.mount_point,
+            d.used_percent,
+            d.used_human,
+            d.total_human,
+            d.available_human,
+            d.file_system
+        );
+    }
+
+    println!("\nWATCH TARGETS (read-only)");
+    if report.targets.is_empty() {
+        println!("  (no watch targets configured; run `disk-monitor-cli config status`)");
+    }
+    for t in &report.targets {
+        if t.total_bytes == 0 && t.severity == Severity::Ok {
+            continue;
+        }
+        println!(
+            "  [{:<8}] {:<24} {:>9}  (limit {:>4.1} GB, {} match{})",
+            sev_str(t.severity),
+            t.name,
+            t.total_human,
+            t.threshold_gb,
+            t.match_count,
+            if t.match_count == 1 { "" } else { "es" }
+        );
+        for h in t.hits.iter().take(5) {
+            let age = h
+                .age_days
+                .map(|d| format!("{d}d ago"))
+                .unwrap_or_else(|| "unknown".into());
+            println!("      {:>9}  ({:<8})  {}", h.human, age, h.display_path);
+        }
+    }
+}
+
+fn sev_str(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Ok => "OK",
+        Severity::Warning => "WARNING",
+        Severity::Critical => "CRITICAL",
+    }
+}
+
+fn print_help() {
+    println!(
+        "disk-monitor-cli — read-only disk monitor & configuration CLI
+
+USAGE:
+  disk-monitor-cli [COMMAND] [OPTIONS]
+
+COMMANDS:
+  scan      Run a fresh read-only scan and print results (default)
+  latest    Print the latest cached scan from the background app (falls back to scan)
+  targets   Print configured watch targets, thresholds, and project roots
+  config    Inspect and manage all disk-monitor settings (`config --help` for details)
+
+OPTIONS:
+  -j, --json         Emit structured JSON for agents and scripts
+  --alerts-only      Include only disks/targets currently at warning or critical
+  --all              Include disabled watch targets in output
+  --limit <N>        Limit individual matched paths returned per target (default: all)
+  -h, --help         Show this help"
+    );
+}
+
+fn print_config_help() {
+    println!(
+        "disk-monitor-cli config — manage disk-monitor configuration
+
+USAGE:
+  disk-monitor-cli config <SUBCOMMAND> [OPTIONS]
+
+SUBCOMMANDS:
+  status [--json]
+      Show whether disk-monitor is configured, current config, detected project
+      roots, and available preset targets.
+
+  init [--presets] [--detect-roots] [--force] [--json]
+      Create config.toml. Starts empty unless --presets and/or --detect-roots are set.
+
+  show [--json]
+      Print the current config.toml.
+
+  set [OPTIONS] [--json]
+      --disk-warn <1-99>             Disk warning threshold (%)
+      --disk-critical <1-99>         Disk critical threshold (%)
+      --scan-interval <minutes>      Background scan interval
+      --alert-cooldown <minutes>     Notification cooldown
+      --notifications <true|false>   Enable/disable desktop notifications
+      --background <true|false>      Keep running in tray when window closes
+      --max-depth <1-20>             Project root scan depth
+
+  root list [--json]
+  root add <path> [--json]
+  root remove <path> [--json]
+
+  target list [--presets] [--json]
+  target add-preset <id|all> [--json]
+  target add --id <id> --name <name> --threshold-gb <gb>
+             (--path <dir>... | --pattern <dir_name>...)
+             [--category <cat>] [--description <desc>] [--disabled] [--json]
+  target enable <id> [--json]
+  target disable <id> [--json]
+  target threshold <id> <gb> [--json]
+  target remove <id> [--json]
+
+  reset [--json]
+      Remove config.toml and return to an unconfigured state."
+    );
+}

@@ -1,0 +1,228 @@
+mod alerts;
+mod tray;
+mod ui;
+
+use alerts::AlertEngine;
+use disk_monitor::config::AppConfig;
+use disk_monitor::scanner::{
+    ScanOptions, ScanSnapshot, Severity, format_bytes, run_scan_with_options, save_latest_snapshot,
+};
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::{
+    AnyWindowHandle, App, Bounds, Entity, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    prelude::*, px, size,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use tray::{TrayCommand, TrayController};
+use ui::{DiskMonitorView, SharedMonitor};
+
+type WindowSlot = Arc<Mutex<Option<(AnyWindowHandle, Entity<DiskMonitorView>)>>>;
+
+fn main() {
+    let start_in_background = std::env::args().any(|a| a == "--background" || a == "-b");
+
+    let config = AppConfig::load();
+    let (scan_tx, scan_rx) = mpsc::channel::<()>();
+    let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+    let generation = Arc::new(AtomicU64::new(0));
+
+    let tray = Arc::new(TrayController::spawn(tray_tx));
+
+    let shared = Arc::new(Mutex::new(SharedMonitor {
+        config,
+        snapshot: None,
+        scanning: true,
+        alerts: AlertEngine::new(),
+        status_message: None,
+        tray: Some(tray),
+        scan_trigger: scan_tx,
+        generation: generation.clone(),
+    }));
+
+    spawn_background_scanner(shared.clone(), scan_rx);
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            ui::harbor::install(cx);
+
+            let active_window: WindowSlot = Arc::new(Mutex::new(None));
+
+            if !start_in_background {
+                open_monitor_window(cx, shared.clone(), active_window.clone());
+                cx.activate(true);
+            }
+
+            // Poll tray commands and background scan updates without blocking the UI thread.
+            let shared_poll = shared.clone();
+            let window_poll = active_window.clone();
+            let mut last_seen_gen = generation.load(Ordering::Relaxed);
+
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+
+                    // Drain tray commands.
+                    while let Ok(cmd) = tray_rx.try_recv() {
+                        match cmd {
+                            TrayCommand::ShowWindow => {
+                                let shared_open = shared_poll.clone();
+                                let win_slot = window_poll.clone();
+                                let _ = cx.update(|cx| {
+                                    let existing = win_slot.lock().unwrap().clone();
+                                    let focused = existing
+                                        .and_then(|(handle, view)| {
+                                            handle
+                                                .update(cx, |_, window, cx| {
+                                                    window.activate_window();
+                                                    view.update(cx, |_, cx| cx.notify());
+                                                })
+                                                .ok()
+                                        })
+                                        .is_some();
+
+                                    if !focused {
+                                        open_monitor_window(cx, shared_open, win_slot.clone());
+                                    }
+                                    cx.activate(true);
+                                });
+                            }
+                            TrayCommand::ScanNow => {
+                                if let Ok(guard) = shared_poll.lock() {
+                                    guard.trigger_scan();
+                                }
+                            }
+                            TrayCommand::Quit => {
+                                let _ = cx.update(|cx| cx.quit());
+                                return;
+                            }
+                        }
+                    }
+
+                    // Refresh open window when a background scan completes or config changes.
+                    let current_gen = shared_poll
+                        .lock()
+                        .map(|g| g.generation.load(Ordering::Relaxed))
+                        .unwrap_or(last_seen_gen);
+
+                    if current_gen != last_seen_gen {
+                        last_seen_gen = current_gen;
+                        let win_slot = window_poll.clone();
+                        let _ = cx.update(|cx| {
+                            let existing = win_slot.lock().unwrap().clone();
+                            if let Some((handle, view)) = existing
+                                && handle
+                                    .update(cx, |_, _, cx| {
+                                        view.update(cx, |_, cx| cx.notify());
+                                    })
+                                    .is_err()
+                            {
+                                *win_slot.lock().unwrap() = None;
+                            }
+                        });
+                    }
+                }
+            })
+            .detach();
+        });
+}
+
+fn open_monitor_window(
+    cx: &mut App,
+    shared: Arc<Mutex<SharedMonitor>>,
+    window_slot: WindowSlot,
+) {
+    let bounds = Bounds::centered(None, size(px(780.0), px(660.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(620.0), px(480.0))),
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..TitleBar::window_options()
+    };
+
+    let shared_close = shared.clone();
+    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+        window.on_window_should_close(cx, move |_window, cx| {
+            let keep_bg = shared_close
+                .lock()
+                .map(|g| g.config.run_in_background)
+                .unwrap_or(true);
+            if !keep_bg {
+                cx.quit();
+            }
+            true
+        });
+        cx.new(|cx| DiskMonitorView::new(shared.clone(), window, cx))
+    });
+
+    cx.spawn(async move |_cx| {
+        if let Ok(pair) = open_task.await {
+            *window_slot.lock().unwrap() = Some(pair);
+        }
+    })
+    .detach();
+}
+
+fn spawn_background_scanner(shared: Arc<Mutex<SharedMonitor>>, scan_rx: mpsc::Receiver<()>) {
+    thread::Builder::new()
+        .name("disk-monitor-scanner".into())
+        .spawn(move || loop {
+            let cfg = {
+                let mut guard = shared.lock().unwrap();
+                guard.scanning = true;
+                guard.bump();
+                guard.config.clone()
+            };
+
+            let snapshot = run_scan_with_options(
+                &cfg,
+                ScanOptions {
+                    max_hits_per_target: Some(25),
+                },
+            );
+            let _ = save_latest_snapshot(&snapshot);
+
+            {
+                let mut guard = shared.lock().unwrap();
+                let state = &mut *guard;
+                state.alerts.evaluate(&snapshot, &state.config);
+                if let Some(tray) = &state.tray {
+                    tray.update(format_tray_summary(&snapshot), snapshot.worst_severity());
+                }
+                state.snapshot = Some(snapshot);
+                state.scanning = false;
+                state.bump();
+            }
+
+            let wait_secs = shared
+                .lock()
+                .map(|g| g.config.scan_interval_minutes.max(1) * 60)
+                .unwrap_or(900);
+
+            match scan_rx.recv_timeout(Duration::from_secs(wait_secs)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                    while scan_rx.try_recv().is_ok() {}
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        })
+        .expect("failed to spawn scanner thread");
+}
+
+fn format_tray_summary(snap: &ScanSnapshot) -> String {
+    let alerts = snap.active_alert_count();
+    let watched = format_bytes(snap.total_watched_bytes());
+    match snap.worst_severity() {
+        Severity::Ok => format!("All clear · {watched} watched"),
+        Severity::Warning => format!("{alerts} warning(s) · {watched} watched"),
+        Severity::Critical => format!("{alerts} critical alert(s) · {watched} watched"),
+    }
+}

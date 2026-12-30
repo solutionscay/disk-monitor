@@ -1,0 +1,1294 @@
+pub mod harbor;
+
+use crate::alerts::AlertEngine;
+use crate::tray::TrayController;
+use disk_monitor::config::{
+    AppConfig, WatchKind, WatchTarget, config_path, default_watch_targets,
+};
+use disk_monitor::scanner::{
+    DiskReport, ScanSnapshot, Severity, TargetReport, display_path, format_bytes,
+};
+use gpui_kit::component::{
+    Disableable as _, Icon, IconName, Sizable as _, TitleBar,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputState},
+    scroll::ScrollableElement as _,
+    switch::Switch,
+    tab::{Tab, TabBar},
+    v_flex, window_border,
+};
+use gpui_kit::{
+    AnyElement, App, Context, Div, Entity, FontWeight, IntoElement, Render, SharedString, Window,
+    div, prelude::*, px, relative,
+};
+use harbor::*;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+
+/// Shared application state accessed by both the background scanner thread and GPUI views.
+pub struct SharedMonitor {
+    pub config: AppConfig,
+    pub snapshot: Option<ScanSnapshot>,
+    pub scanning: bool,
+    pub alerts: AlertEngine,
+    pub status_message: Option<String>,
+    pub tray: Option<Arc<TrayController>>,
+    pub scan_trigger: Sender<()>,
+    pub generation: Arc<AtomicU64>,
+}
+
+impl SharedMonitor {
+    pub fn trigger_scan(&self) {
+        let _ = self.scan_trigger.send(());
+    }
+
+    pub fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn save_config(&mut self) {
+        match self.config.save() {
+            Ok(()) => self.status_message = None,
+            Err(err) => self.status_message = Some(format!("Config save failed: {err}")),
+        }
+        self.bump();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Overview,
+    Targets,
+    Alerts,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewTargetMode {
+    Path,
+    ProjectPattern,
+}
+
+pub struct DiskMonitorView {
+    shared: Arc<Mutex<SharedMonitor>>,
+    tab: ActiveTab,
+    expanded_targets: HashSet<String>,
+    root_input: Entity<InputState>,
+    target_name_input: Entity<InputState>,
+    target_value_input: Entity<InputState>,
+    new_target_mode: NewTargetMode,
+    new_target_threshold_gb: f64,
+    form_feedback: Option<String>,
+}
+
+impl DiskMonitorView {
+    pub fn new(
+        shared: Arc<Mutex<SharedMonitor>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let root_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("~/Projects or /path/to/code"));
+        let target_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Label (e.g. Zig Cache)"));
+        let target_value_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Path (~/.cache/zig) or dir name")
+        });
+
+        Self {
+            shared,
+            tab: ActiveTab::Overview,
+            expanded_targets: HashSet::new(),
+            root_input,
+            target_name_input,
+            target_value_input,
+            new_target_mode: NewTargetMode::Path,
+            new_target_threshold_gb: 2.0,
+            form_feedback: None,
+        }
+    }
+
+    fn mutate_config<F>(&mut self, cx: &mut Context<Self>, trigger_rescan: bool, f: F)
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        if let Ok(mut guard) = self.shared.lock() {
+            f(&mut guard.config);
+            guard.save_config();
+            if trigger_rescan {
+                guard.trigger_scan();
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.root_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.form_feedback = Some("Enter a directory path to watch for projects.".into());
+            cx.notify();
+            return;
+        }
+        self.mutate_config(cx, true, |cfg| {
+            if !cfg.project_roots.contains(&raw) {
+                cfg.project_roots.push(raw);
+            }
+        });
+        self.root_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.form_feedback = None;
+    }
+
+    fn add_custom_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.target_name_input.read(cx).value().trim().to_string();
+        let raw_val = self.target_value_input.read(cx).value().trim().to_string();
+
+        if name.is_empty() || raw_val.is_empty() {
+            self.form_feedback = Some("Enter both a name and a path or folder pattern.".into());
+            cx.notify();
+            return;
+        }
+
+        let items: Vec<String> = raw_val
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if items.is_empty() {
+            self.form_feedback = Some("Enter at least one path or folder name.".into());
+            cx.notify();
+            return;
+        }
+
+        let slug: String = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let id = format!("custom-{}-{}", slug, chrono::Local::now().timestamp());
+        let (category, description, kind) = match self.new_target_mode {
+            NewTargetMode::Path => (
+                "Custom Path".to_string(),
+                items.join(", "),
+                WatchKind::Paths { paths: items },
+            ),
+            NewTargetMode::ProjectPattern => (
+                "Custom Pattern".to_string(),
+                format!("Matches {} under project roots", items.join(", ")),
+                WatchKind::ProjectPattern { dir_names: items },
+            ),
+        };
+
+        let target = WatchTarget {
+            id,
+            name,
+            category,
+            description,
+            enabled: true,
+            threshold_gb: self.new_target_threshold_gb,
+            builtin: false,
+            kind,
+        };
+
+        self.mutate_config(cx, true, |cfg| {
+            cfg.targets.push(target);
+        });
+        self.target_name_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.target_value_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.form_feedback = None;
+    }
+
+    fn render_title_bar(
+        &self,
+        scanning: bool,
+        alert_count: usize,
+        worst: Severity,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let shared_close = self.shared.clone();
+        let (status, sev) = if scanning {
+            ("Scanning".to_string(), None)
+        } else if alert_count == 0 {
+            ("All clear".to_string(), Some(Severity::Ok))
+        } else if alert_count == 1 {
+            ("1 alert".to_string(), Some(worst))
+        } else {
+            (format!("{alert_count} alerts"), Some(worst))
+        };
+        let dot = match sev {
+            None => WORKING,
+            Some(Severity::Ok) => OK,
+            Some(s) => mark(s),
+        };
+
+        TitleBar::new()
+            .on_close_window(move |_, window, cx| {
+                let keep_bg = shared_close
+                    .lock()
+                    .map(|g| g.config.run_in_background)
+                    .unwrap_or(true);
+                window.remove_window();
+                if !keep_bg {
+                    cx.quit();
+                }
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_between()
+                    .pr(px(8.0))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c(TEXT))
+                                    .child("Disk Monitor"),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(div().size(px(6.0)).rounded_full().bg(c(dot)))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(c(TEXT_3))
+                                            .child(status),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("scan-now-btn")
+                            .xsmall()
+                            .ghost()
+                            .loading(scanning)
+                            .label(if scanning { "Scanning" } else { "Scan now" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Ok(guard) = this.shared.lock() {
+                                    guard.trigger_scan();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    /// The page list, as Skiff's Settings draws it: 40px rows on rules, a
+    /// count at the right, and a 2px bar at the current page.
+    fn render_nav(&self, counts: [String; 4], cx: &mut Context<Self>) -> impl IntoElement {
+        let now = self.tab;
+        let tab = |tab: ActiveTab, count: String, cx: &mut Context<Self>| {
+            let on = tab == now;
+            div()
+                .id(SharedString::from(format!("nav-{}", tab.name())))
+                .h(px(40.0))
+                .flex_none()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(16.0))
+                .border_b_1()
+                .border_color(c(RULE))
+                .text_size(px(13.0))
+                .text_color(c(if on { TEXT } else { TEXT_2 }))
+                .cursor_pointer()
+                .when(on, |d| {
+                    d.bg(row_sel()).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.0))
+                            .bg(c(SEL_BAR)),
+                    )
+                })
+                .when(!on, |d| d.hover(|s| s.bg(hover()).text_color(c(TEXT))))
+                .child(div().flex_1().min_w_0().truncate().child(tab.name()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_3))
+                        .child(count),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tab = tab;
+                    cx.notify();
+                }))
+        };
+        let [overview, targets, alerts, settings] = counts;
+
+        v_flex()
+            .w(px(184.0))
+            .flex_none()
+            .h_full()
+            .bg(c(ITEM))
+            .border_r_1()
+            .border_color(c(RULE))
+            .child(band("Monitor"))
+            .child(tab(ActiveTab::Overview, overview, cx))
+            .child(tab(ActiveTab::Targets, targets, cx))
+            .child(tab(ActiveTab::Alerts, alerts, cx))
+            .child(band("App"))
+            .child(tab(ActiveTab::Settings, settings, cx))
+    }
+
+    fn render_overview(&self, snapshot: Option<&ScanSnapshot>, config: &AppConfig) -> AnyElement {
+        let Some(snap) = snapshot else {
+            return empty("Scanning disks", "The first scan runs at start. It takes a few seconds.");
+        };
+
+        let top_targets: Vec<&TargetReport> = snap
+            .targets
+            .iter()
+            .filter(|t| t.enabled && t.total_bytes > 0)
+            .take(5)
+            .collect();
+
+        v_flex()
+            .child(band_with(
+                "Mounted disks",
+                meta(format!(
+                    "Warning {}% · Critical {}%",
+                    config.disk_warn_percent, config.disk_critical_percent
+                )),
+            ))
+            .children(snap.disks.iter().map(render_disk_row))
+            .child(band_with(
+                "Largest targets",
+                meta(format!("{} watched", format_bytes(snap.total_watched_bytes()))),
+            ))
+            .child(if top_targets.is_empty() {
+                empty(
+                    "Nothing to report",
+                    "No enabled cache or build folder holds data yet.",
+                )
+            } else {
+                v_flex()
+                    .children(top_targets.into_iter().map(render_compact_target_row))
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_targets(&self, snapshot: Option<&ScanSnapshot>, cx: &mut Context<Self>) -> AnyElement {
+        let Some(snap) = snapshot else {
+            return empty("Scanning targets", "Sizes show when the scan is complete.");
+        };
+
+        v_flex()
+            .child(band_with(
+                "Watch targets",
+                meta("Select a row to see its largest folders."),
+            ))
+            .children(snap.targets.iter().map(|target| {
+                let expanded = self.expanded_targets.contains(&target.id);
+                let target_id = target.id.clone();
+                let pct = if target.threshold_bytes > 0 {
+                    (target.total_bytes as f32 / target.threshold_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let can_open = !target.top_hits.is_empty();
+                let name_color = if target.enabled { TEXT } else { TEXT_DIM };
+
+                v_flex()
+                    .id(SharedString::from(format!("target-row-{}", target.id)))
+                    .gap(px(6.0))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(c(RULE))
+                    .when(expanded, |d| d.bg(row_sel()))
+                    .when(can_open, |d| {
+                        d.cursor_pointer()
+                            .when(!expanded, |d| d.hover(|s| s.bg(hover())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_targets.remove(&target_id) {
+                                    this.expanded_targets.insert(target_id.clone());
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div().w(px(12.0)).flex_none().when(can_open, |d| {
+                                    d.child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(c(TEXT_3)),
+                                    )
+                                }),
+                            )
+                            .child(square(target.severity))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(13.0))
+                                    .text_color(c(name_color))
+                                    .child(target.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_3))
+                                    .child(target.category.clone()),
+                            )
+                            .when_some(state_words(target.severity), |d, (w, tint)| {
+                                d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_DIM))
+                                    .child(matches(target.match_count)),
+                            )
+                            .child(if target.enabled {
+                                size_of(target.total_bytes, target.threshold_gb).into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_DIM))
+                                    .child("Paused")
+                                    .into_any_element()
+                            }),
+                    )
+                    .when(target.enabled, |d| d.child(div().pl(px(40.0)).child(bar(pct, target.severity))))
+                    .when(expanded, |d| {
+                        d.child(
+                            v_flex()
+                                .pl(px(40.0))
+                                .pt(px(4.0))
+                                .child(
+                                    div()
+                                        .pb(px(4.0))
+                                        .text_size(px(12.0))
+                                        .text_color(c(TEXT_3))
+                                        .child(target.description.clone()),
+                                )
+                                .children(target.top_hits.iter().map(|hit| {
+                                    h_flex()
+                                        .h(px(24.0))
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .font_family(MONO)
+                                        .text_size(px(12.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(c(TEXT_2))
+                                                .child(display_path(&hit.path)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(c(TEXT_3))
+                                                .child(format_bytes(hit.bytes)),
+                                        )
+                                })),
+                        )
+                    })
+            }))
+            .into_any_element()
+    }
+
+    fn render_alerts(&self, active: usize, cx: &mut Context<Self>) -> AnyElement {
+        let events = self
+            .shared
+            .lock()
+            .map(|g| g.alerts.history().to_vec())
+            .unwrap_or_default();
+        let has_events = !events.is_empty();
+
+        v_flex()
+            .child(band_with(
+                "Alert history",
+                h_flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(meta(match active {
+                        0 => "None active now".to_string(),
+                        1 => "1 active now".to_string(),
+                        n => format!("{n} active now"),
+                    }))
+                    .child(Button::new("clear-alerts-btn")
+                    .xsmall()
+                    .ghost()
+                    .label("Clear log")
+                    .disabled(!has_events)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Ok(mut guard) = this.shared.lock() {
+                            guard.alerts.clear_history();
+                        }
+                        cx.notify();
+                    })))
+                    .into_any_element(),
+            ))
+            .child(if !has_events && active > 0 {
+                empty(
+                    "Log is clear",
+                    "Active alerts still show on Overview and Targets until usage drops.",
+                )
+            } else if !has_events {
+                empty(
+                    "No alerts",
+                    "An alert shows here when a disk or target goes over its limit.",
+                )
+            } else {
+                v_flex()
+                    .children(events.into_iter().map(|ev| {
+                        v_flex()
+                            .gap(px(4.0))
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .border_b_1()
+                            .border_color(c(RULE))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(square(ev.severity))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.0))
+                                            .text_color(c(TEXT))
+                                            .child(ev.title),
+                                    )
+                                    .when_some(state_words(ev.severity), |d, (w, tint)| {
+                                        d.child(
+                                            div().text_size(px(12.0)).text_color(c(tint)).child(w),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(MONO)
+                                            .text_size(px(12.0))
+                                            .text_color(c(TEXT_3))
+                                            .child(ev.timestamp.format("%H:%M:%S").to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(18.0))
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_3))
+                                    .child(if ev.notified {
+                                        ev.detail
+                                    } else {
+                                        format!("{} · Not notified", ev.detail)
+                                    }),
+                            )
+                    }))
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_settings(&self, config: &AppConfig, cx: &mut Context<Self>) -> AnyElement {
+        let cfg_file = display_path(&config_path());
+
+        v_flex()
+            .child(band("Thresholds"))
+            .child(stepper_row(
+                "Disk warning",
+                format!("{}%", config.disk_warn_percent),
+                "warn-dec",
+                "warn-inc",
+                cx.listener(|this, _, _, cx| {
+                    this.mutate_config(cx, true, |c| {
+                        c.disk_warn_percent = c.disk_warn_percent.saturating_sub(5).max(50);
+                    });
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.mutate_config(cx, true, |c| {
+                        c.disk_warn_percent =
+                            (c.disk_warn_percent + 5).min(c.disk_critical_percent.saturating_sub(5));
+                    });
+                }),
+            ))
+            .child(stepper_row(
+                "Disk critical",
+                format!("{}%", config.disk_critical_percent),
+                "crit-dec",
+                "crit-inc",
+                cx.listener(|this, _, _, cx| {
+                    this.mutate_config(cx, true, |c| {
+                        c.disk_critical_percent = c
+                            .disk_critical_percent
+                            .saturating_sub(5)
+                            .max(c.disk_warn_percent + 5);
+                    });
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.mutate_config(cx, true, |c| {
+                        c.disk_critical_percent = (c.disk_critical_percent + 5).min(98);
+                    });
+                }),
+            ))
+            .child(stepper_row(
+                "Scan interval",
+                format!("{} min", config.scan_interval_minutes),
+                "int-dec",
+                "int-inc",
+                cx.listener(|this, _, _, cx| {
+                    this.mutate_config(cx, false, |c| {
+                        c.scan_interval_minutes = match c.scan_interval_minutes {
+                            0..=5 => 1,
+                            6..=15 => 5,
+                            16..=30 => 15,
+                            _ => 30,
+                        };
+                    });
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.mutate_config(cx, false, |c| {
+                        c.scan_interval_minutes = match c.scan_interval_minutes {
+                            0..=1 => 5,
+                            2..=5 => 15,
+                            6..=15 => 30,
+                            _ => 60,
+                        };
+                    });
+                }),
+            ))
+            .child(stepper_row(
+                "Alert cooldown",
+                format!("{} min", config.alert_cooldown_minutes),
+                "cool-dec",
+                "cool-inc",
+                cx.listener(|this, _, _, cx| {
+                    this.mutate_config(cx, false, |c| {
+                        c.alert_cooldown_minutes = c.alert_cooldown_minutes.saturating_sub(15).max(5);
+                    });
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.mutate_config(cx, false, |c| {
+                        c.alert_cooldown_minutes = (c.alert_cooldown_minutes + 15).min(360);
+                    });
+                }),
+            ))
+            .child(band("Background"))
+            .child(
+                row()
+                    .child(label_cell("Desktop notifications"))
+                    .child(
+                        Switch::new("toggle-notify")
+                            .small()
+                            .checked(config.desktop_notifications)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let val = *checked;
+                                this.mutate_config(cx, false, |c| c.desktop_notifications = val);
+                            })),
+                    ),
+            )
+            .child(
+                row()
+                    .child(label_cell("Keep running in the tray when the window closes"))
+                    .child(
+                        Switch::new("toggle-bg")
+                            .small()
+                            .checked(config.run_in_background)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let val = *checked;
+                                this.mutate_config(cx, false, |c| c.run_in_background = val);
+                            })),
+                    ),
+            )
+            .child(band("Project roots"))
+            .children(config.project_roots.iter().enumerate().map(|(idx, root)| {
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO)
+                            .text_size(px(12.0))
+                            .text_color(c(TEXT_2))
+                            .child(root.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("rm-root-{idx}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mutate_config(cx, true, |c| {
+                                    if idx < c.project_roots.len() {
+                                        c.project_roots.remove(idx);
+                                    }
+                                });
+                            })),
+                    )
+            }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(c(RULE))
+                    .child(div().flex_1().child(Input::new(&self.root_input).small().cleanable(true)))
+                    .child(
+                        Button::new("add-root-btn")
+                            .small()
+                            .primary()
+                            .label("Add root")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_project_root(window, cx);
+                            })),
+                    ),
+            )
+            .child(band_with(
+                "Watch targets",
+                Button::new("reset-targets-btn")
+                    .xsmall()
+                    .ghost()
+                    .label("Reset preloaded")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mutate_config(cx, true, |c| {
+                            c.targets = default_watch_targets();
+                        });
+                    }))
+                    .into_any_element(),
+            ))
+            .children(config.targets.iter().enumerate().map(|(idx, target)| {
+                let enabled = target.enabled;
+                row()
+                    .child(
+                        Switch::new(SharedString::from(format!("toggle-target-{idx}")))
+                            .small()
+                            .checked(enabled)
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                let val = *checked;
+                                this.mutate_config(cx, true, |c| {
+                                    if let Some(t) = c.targets.get_mut(idx) {
+                                        t.enabled = val;
+                                    }
+                                });
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_baseline()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(13.0))
+                                    .text_color(c(if enabled { TEXT } else { TEXT_DIM }))
+                                    .child(target.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_3))
+                                    .child(target.category.clone()),
+                            ),
+                    )
+                    .child(stepper(
+                        format!("{:.1} GB", target.threshold_gb),
+                        SharedString::from(format!("th-dec-{idx}")),
+                        SharedString::from(format!("th-inc-{idx}")),
+                        cx.listener(move |this, _, _, cx| {
+                            this.mutate_config(cx, true, |c| {
+                                if let Some(t) = c.targets.get_mut(idx) {
+                                    t.threshold_gb = (t.threshold_gb - 1.0).max(0.5);
+                                }
+                            });
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            this.mutate_config(cx, true, |c| {
+                                if let Some(t) = c.targets.get_mut(idx) {
+                                    t.threshold_gb = (t.threshold_gb + 1.0).min(500.0);
+                                }
+                            });
+                        }),
+                    ))
+                    .child(div().w(px(24.0)).flex_none().when(!target.builtin, |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!("rm-target-{idx}")))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Remove target")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_config(cx, true, |c| {
+                                        if idx < c.targets.len() {
+                                            c.targets.remove(idx);
+                                        }
+                                    });
+                                })),
+                        )
+                    }))
+            }))
+            .child(band("Add a target"))
+            .child(
+                v_flex()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(c(RULE))
+                    .child(
+                        TabBar::new("custom-target-mode")
+                            .segmented()
+                            .small()
+                            .selected_index(match self.new_target_mode {
+                                NewTargetMode::Path => 0,
+                                NewTargetMode::ProjectPattern => 1,
+                            })
+                            .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                this.new_target_mode = if *idx == 0 {
+                                    NewTargetMode::Path
+                                } else {
+                                    NewTargetMode::ProjectPattern
+                                };
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label("Exact paths"))
+                            .child(Tab::new().label("Folder names in projects")),
+                    )
+                    .child(Input::new(&self.target_name_input).small().cleanable(true))
+                    .child(Input::new(&self.target_value_input).small().cleanable(true))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(label_cell("Limit"))
+                                    .child(stepper(
+                                        format!("{:.1} GB", self.new_target_threshold_gb),
+                                        "new-th-dec".into(),
+                                        "new-th-inc".into(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.new_target_threshold_gb =
+                                                (this.new_target_threshold_gb - 1.0).max(0.5);
+                                            cx.notify();
+                                        }),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.new_target_threshold_gb =
+                                                (this.new_target_threshold_gb + 1.0).min(500.0);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                Button::new("add-target-btn")
+                                    .small()
+                                    .primary()
+                                    .label("Add target")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_custom_target(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(self.form_feedback.clone(), |el, msg| {
+                        el.child(div().text_size(px(12.0)).text_color(c(WAITING_TEXT)).child(msg))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .text_size(px(12.0))
+                    .text_color(c(TEXT_3))
+                    .child("Config file")
+                    .child(div().min_w_0().truncate().font_family(MONO).child(cfg_file)),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for DiskMonitorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (config, snapshot, scanning, status_msg) = {
+            let guard = self.shared.lock().unwrap();
+            (
+                guard.config.clone(),
+                guard.snapshot.clone(),
+                guard.scanning,
+                guard.status_message.clone(),
+            )
+        };
+
+        let alert_count = snapshot
+            .as_ref()
+            .map(ScanSnapshot::active_alert_count)
+            .unwrap_or(0);
+        let worst = snapshot
+            .as_ref()
+            .map(ScanSnapshot::worst_severity)
+            .unwrap_or(Severity::Ok);
+
+        let (footer_left, footer_error) = if let Some(msg) = status_msg {
+            (msg, true)
+        } else if let Some(snap) = &snapshot {
+            (
+                format!(
+                    "Last scan {} · {} ms",
+                    snap.scanned_at.format("%H:%M:%S"),
+                    snap.duration_ms
+                ),
+                false,
+            )
+        } else {
+            ("Starting the background monitor".to_string(), false)
+        };
+
+        let counts = [
+            snapshot
+                .as_ref()
+                .map(|s| s.disks.len().to_string())
+                .unwrap_or_default(),
+            snapshot
+                .as_ref()
+                .map(|s| format_bytes(s.total_watched_bytes()))
+                .unwrap_or_default(),
+            if alert_count > 0 {
+                alert_count.to_string()
+            } else {
+                String::new()
+            },
+            String::new(),
+        ];
+
+        let body = match self.tab {
+            ActiveTab::Overview => self.render_overview(snapshot.as_ref(), &config),
+            ActiveTab::Targets => self.render_targets(snapshot.as_ref(), cx),
+            ActiveTab::Alerts => self.render_alerts(alert_count, cx),
+            ActiveTab::Settings => self.render_settings(&config, cx),
+        };
+
+        window_border().shadow_size(px(0.0)).child(
+            v_flex()
+                .size_full()
+                .bg(c(BG))
+                .text_color(c(TEXT))
+                .font_family("Inter")
+                .child(self.render_title_bar(scanning, alert_count, worst, cx))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .items_start()
+                        .child(self.render_nav(counts, cx))
+                        .child(
+                            div()
+                                .id("main-scroll-body")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h_full()
+                                .overflow_y_scrollbar()
+                                .child(body),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .h(px(28.0))
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .px(px(16.0))
+                        .bg(c(BG_DEEP))
+                        .border_t_1()
+                        .border_color(c(RULE))
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_3))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(footer_error, |d| d.text_color(c(ERROR_TEXT)))
+                                .child(footer_left),
+                        )
+                        .child(div().flex_none().child(if config.run_in_background {
+                            "Read only · Runs in the tray"
+                        } else {
+                            "Read only · Quits on close"
+                        })),
+                ),
+        )
+    }
+}
+
+impl ActiveTab {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Targets => "Targets",
+            Self::Alerts => "Alerts",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// `.set-band`: a 40px head over a group of rows, in small semibold words.
+fn band(words: &'static str) -> Div {
+    h_flex()
+        .h(px(40.0))
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .bg(c(HEAD))
+        .border_b_1()
+        .border_color(c(RULE))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(TEXT_3))
+                .child(words),
+        )
+}
+
+fn band_with(words: &'static str, right: AnyElement) -> Div {
+    band(words).child(right)
+}
+
+fn meta(words: impl Into<SharedString>) -> AnyElement {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(px(12.0))
+        .text_color(c(TEXT_3))
+        .child(words.into())
+        .into_any_element()
+}
+
+/// A 40px row of cells on a rule.
+fn row() -> Div {
+    h_flex()
+        .min_h(px(40.0))
+        .items_center()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .border_b_1()
+        .border_color(c(RULE))
+}
+
+fn label_cell(words: &'static str) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .text_size(px(13.0))
+        .text_color(c(TEXT_2))
+        .child(words)
+}
+
+/// The square of a thing's state.
+fn square(sev: Severity) -> Div {
+    div().size(px(8.0)).flex_none().rounded(px(2.0)).bg(c(mark(sev)))
+}
+
+/// A 3px usage bar; `fraction` is 0..1.
+fn bar(fraction: f32, sev: Severity) -> Div {
+    div()
+        .h(px(3.0))
+        .w_full()
+        .rounded(px(2.0))
+        .bg(c(RULE))
+        .child(
+            div()
+                .h_full()
+                .rounded(px(2.0))
+                .w(relative(fraction.clamp(0.0, 1.0)))
+                .bg(c(bar_fill(sev))),
+        )
+}
+
+/// "4.2 GB / 10 GB": the size, then its limit in a quieter tone.
+fn size_of(bytes: u64, limit_gb: f64) -> Div {
+    h_flex()
+        .flex_none()
+        .gap(px(4.0))
+        .font_family(MONO)
+        .text_size(px(12.0))
+        .child(div().text_color(c(TEXT)).child(format_bytes(bytes)))
+        .child(div().text_color(c(TEXT_DIM)).child(format!("/ {limit_gb:.0} GB")))
+}
+
+fn empty(title: &'static str, detail: &'static str) -> AnyElement {
+    v_flex()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(24.0))
+        .py(px(40.0))
+        .child(div().text_size(px(13.0)).text_color(c(TEXT_2)).child(title))
+        .child(div().text_size(px(12.0)).text_color(c(TEXT_3)).child(detail))
+        .into_any_element()
+}
+
+fn render_disk_row(disk: &DiskReport) -> impl IntoElement {
+    let detail = if disk.name.is_empty() {
+        disk.file_system.clone()
+    } else {
+        format!("{} · {}", disk.file_system, disk.name)
+    };
+
+    v_flex()
+        .gap(px(8.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .border_b_1()
+        .border_color(c(RULE))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(square(disk.severity))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(13.0))
+                        .text_color(c(TEXT))
+                        .child(disk.mount_point.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_3))
+                        .child(detail),
+                )
+                .when_some(state_words(disk.severity), |d, (w, tint)| {
+                    d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_3))
+                        .child(format!(
+                            "{} free of {}",
+                            format_bytes(disk.available_bytes),
+                            format_bytes(disk.total_bytes)
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(52.0))
+                        .text_right()
+                        .font_family(MONO)
+                        .text_size(px(13.0))
+                        .text_color(c(TEXT))
+                        .child(format!("{:.1}%", disk.used_percent)),
+                ),
+        )
+        .child(div().pl(px(18.0)).child(bar(disk.used_percent as f32 / 100.0, disk.severity)))
+}
+
+fn matches(n: usize) -> String {
+    format!("{n} match{}", if n == 1 { "" } else { "es" })
+}
+
+fn render_compact_target_row(target: &TargetReport) -> impl IntoElement {
+    row()
+        .child(square(target.severity))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(13.0))
+                .text_color(c(TEXT))
+                .child(target.name.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(c(TEXT_3))
+                .child(target.category.clone()),
+        )
+        .when_some(state_words(target.severity), |d, (w, tint)| {
+            d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
+        })
+        .child(size_of(target.total_bytes, target.threshold_gb))
+}
+
+/// − value +, with the value in mono.
+fn stepper(
+    value: String,
+    dec_id: SharedString,
+    inc_id: SharedString,
+    on_dec: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_inc: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.0))
+        .child(Button::new(dec_id).xsmall().ghost().icon(IconName::Minus).on_click(on_dec))
+        .child(
+            div()
+                .min_w(px(60.0))
+                .text_center()
+                .font_family(MONO)
+                .text_size(px(12.0))
+                .text_color(c(TEXT))
+                .child(value),
+        )
+        .child(Button::new(inc_id).xsmall().ghost().icon(IconName::Plus).on_click(on_inc))
+}
+
+fn stepper_row(
+    label: &'static str,
+    value: String,
+    dec_id: &'static str,
+    inc_id: &'static str,
+    on_dec: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_inc: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    row()
+        .child(label_cell(label))
+        .child(stepper(value, dec_id.into(), inc_id.into(), on_dec, on_inc))
+}

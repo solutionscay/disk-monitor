@@ -1,0 +1,262 @@
+use disk_monitor::config::AppConfig;
+use disk_monitor::scanner::{ScanSnapshot, Severity, display_path, format_bytes};
+use chrono::{DateTime, Local};
+use notify_rust::{Notification, Urgency};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct AlertEvent {
+    #[allow(dead_code)]
+    pub id: String,
+    pub timestamp: DateTime<Local>,
+    pub severity: Severity,
+    pub title: String,
+    pub detail: String,
+    pub notified: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AlertRecord {
+    last_severity: Severity,
+    last_notified_at: Instant,
+}
+
+/// Evaluates scan snapshots against thresholds, throttles repeat desktop notifications,
+/// and records recent alert history.
+#[derive(Debug, Default)]
+pub struct AlertEngine {
+    seen: HashMap<String, AlertRecord>,
+    history: Vec<AlertEvent>,
+}
+
+impl AlertEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn history(&self) -> &[AlertEvent] {
+        &self.history
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// Evaluate a new scan snapshot, emitting desktop notifications for new/escalated/cooled-down alerts.
+    pub fn evaluate(&mut self, snapshot: &ScanSnapshot, config: &AppConfig) -> Vec<AlertEvent> {
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(config.alert_cooldown_minutes.saturating_mul(60));
+        let mut active_ids = std::collections::HashSet::new();
+        let mut newly_emitted = Vec::new();
+
+        for disk in &snapshot.disks {
+            if disk.severity == Severity::Ok {
+                continue;
+            }
+            let key = format!("disk:{}", disk.mount_point);
+            active_ids.insert(key.clone());
+            let label = match disk.severity {
+                Severity::Critical => "Critical disk space",
+                Severity::Warning => "Low disk space",
+                Severity::Ok => unreachable!(),
+            };
+            let title = format!("{label}: {} ({:.1}%)", disk.mount_point, disk.used_percent);
+            let detail = format!(
+                "{} free of {} ({} used)",
+                format_bytes(disk.available_bytes),
+                format_bytes(disk.total_bytes),
+                format_bytes(disk.used_bytes),
+            );
+            if let Some(ev) = self.record_alert(
+                key,
+                disk.severity,
+                title,
+                detail,
+                now,
+                cooldown,
+                config.desktop_notifications,
+            ) {
+                newly_emitted.push(ev);
+            }
+        }
+
+        for target in &snapshot.targets {
+            if !target.enabled || target.severity == Severity::Ok {
+                continue;
+            }
+            let key = format!("target:{}", target.id);
+            active_ids.insert(key.clone());
+            let label = match target.severity {
+                Severity::Critical => "Large cleanup target",
+                Severity::Warning => "Watch target threshold exceeded",
+                Severity::Ok => unreachable!(),
+            };
+            let title = format!("{label}: {}", target.name);
+            let top_hint = target
+                .top_hits
+                .first()
+                .map(|h| {
+                    format!(
+                        " Largest: {} ({})",
+                        display_path(&h.path),
+                        format_bytes(h.bytes)
+                    )
+                })
+                .unwrap_or_default();
+            let detail = format!(
+                "{} used (threshold {:.1} GB across {} location{}).{}",
+                format_bytes(target.total_bytes),
+                target.threshold_gb,
+                target.match_count,
+                if target.match_count == 1 { "" } else { "s" },
+                top_hint
+            );
+            if let Some(ev) = self.record_alert(
+                key,
+                target.severity,
+                title,
+                detail,
+                now,
+                cooldown,
+                config.desktop_notifications,
+            ) {
+                newly_emitted.push(ev);
+            }
+        }
+
+        // Clear resolved alerts so if they cross the threshold again later they notify immediately.
+        self.seen.retain(|k, _| active_ids.contains(k));
+
+        newly_emitted
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_alert(
+        &mut self,
+        key: String,
+        severity: Severity,
+        title: String,
+        detail: String,
+        now: Instant,
+        cooldown: Duration,
+        send_desktop: bool,
+    ) -> Option<AlertEvent> {
+        let should_trigger = match self.seen.get(&key) {
+            None => true,
+            Some(prev) => {
+                severity > prev.last_severity
+                    || now.duration_since(prev.last_notified_at) >= cooldown
+            }
+        };
+
+        if !should_trigger {
+            return None;
+        }
+
+        let notified = if send_desktop {
+            send_desktop_notification(&title, &detail, severity)
+        } else {
+            false
+        };
+
+        self.seen.insert(
+            key.clone(),
+            AlertRecord {
+                last_severity: severity,
+                last_notified_at: now,
+            },
+        );
+
+        let event = AlertEvent {
+            id: key,
+            timestamp: Local::now(),
+            severity,
+            title,
+            detail,
+            notified,
+        };
+        self.history.insert(0, event.clone());
+        if self.history.len() > 100 {
+            self.history.truncate(100);
+        }
+        Some(event)
+    }
+}
+
+fn send_desktop_notification(title: &str, body: &str, severity: Severity) -> bool {
+    let urgency = match severity {
+        Severity::Critical => Urgency::Critical,
+        Severity::Warning => Urgency::Normal,
+        Severity::Ok => Urgency::Low,
+    };
+    let icon = match severity {
+        Severity::Critical => "dialog-error",
+        Severity::Warning => "dialog-warning",
+        Severity::Ok => "drive-harddisk",
+    };
+
+    Notification::new()
+        .appname("Disk Monitor")
+        .summary(title)
+        .body(body)
+        .icon(icon)
+        .urgency(urgency)
+        .show()
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use disk_monitor::scanner::{DiskReport, TargetReport};
+
+    #[test]
+    fn alert_engine_throttles_and_escalates() {
+        let mut engine = AlertEngine::new();
+        let mut cfg = AppConfig::default();
+        cfg.desktop_notifications = false;
+        cfg.alert_cooldown_minutes = 60;
+
+        let make_snap = |sev: Severity, pct: f64| ScanSnapshot {
+            scanned_at: Local::now(),
+            duration_ms: 10,
+            disks: vec![DiskReport {
+                name: "/dev/nvme0n1".into(),
+                mount_point: "/".into(),
+                file_system: "ext4".into(),
+                total_bytes: 100,
+                available_bytes: 15,
+                used_bytes: 85,
+                used_percent: pct,
+                severity: sev,
+            }],
+            targets: vec![TargetReport {
+                id: "rust-target".into(),
+                name: "Rust target/".into(),
+                category: "Build Artifacts".into(),
+                description: String::new(),
+                enabled: true,
+                total_bytes: 0,
+                threshold_bytes: 100,
+                threshold_gb: 5.0,
+                match_count: 0,
+                top_hits: Vec::new(),
+                severity: Severity::Ok,
+            }],
+        };
+
+        // First warning triggers.
+        let first = engine.evaluate(&make_snap(Severity::Warning, 85.0), &cfg);
+        assert_eq!(first.len(), 1);
+
+        // Immediate repeat warning is throttled.
+        let second = engine.evaluate(&make_snap(Severity::Warning, 86.0), &cfg);
+        assert!(second.is_empty());
+
+        // Escalation to Critical triggers immediately.
+        let third = engine.evaluate(&make_snap(Severity::Critical, 92.0), &cfg);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].severity, Severity::Critical);
+    }
+}
