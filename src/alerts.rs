@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct AlertEvent {
-    #[allow(dead_code)]
     pub id: String,
     pub timestamp: DateTime<Local>,
     pub severity: Severity,
@@ -43,7 +42,12 @@ impl AlertEngine {
         self.history.clear();
     }
 
-    /// Evaluate a new scan snapshot, emitting desktop notifications for new/escalated/cooled-down alerts.
+    /// Evaluate a new scan snapshot and record new/escalated/cooled-down alerts.
+    ///
+    /// Returns the alerts that just fired. This never sends desktop notifications itself:
+    /// the caller hands the returned events to the notifier thread (see
+    /// [`send_desktop_notification`]) after it releases any shared lock, so a slow or stuck
+    /// notification backend can never block the UI.
     pub fn evaluate(&mut self, snapshot: &ScanSnapshot, config: &AppConfig) -> Vec<AlertEvent> {
         let now = Instant::now();
         let cooldown = Duration::from_secs(config.alert_cooldown_minutes.saturating_mul(60));
@@ -75,7 +79,6 @@ impl AlertEngine {
                 detail,
                 now,
                 cooldown,
-                config.desktop_notifications,
             ) {
                 newly_emitted.push(ev);
             }
@@ -119,7 +122,6 @@ impl AlertEngine {
                 detail,
                 now,
                 cooldown,
-                config.desktop_notifications,
             ) {
                 newly_emitted.push(ev);
             }
@@ -140,7 +142,6 @@ impl AlertEngine {
         detail: String,
         now: Instant,
         cooldown: Duration,
-        send_desktop: bool,
     ) -> Option<AlertEvent> {
         let should_trigger = match self.seen.get(&key) {
             None => true,
@@ -153,12 +154,6 @@ impl AlertEngine {
         if !should_trigger {
             return None;
         }
-
-        let notified = if send_desktop {
-            send_desktop_notification(&title, &detail, severity)
-        } else {
-            false
-        };
 
         self.seen.insert(
             key.clone(),
@@ -174,7 +169,7 @@ impl AlertEngine {
             severity,
             title,
             detail,
-            notified,
+            notified: false,
         };
         self.history.insert(0, event.clone());
         if self.history.len() > 100 {
@@ -182,9 +177,39 @@ impl AlertEngine {
         }
         Some(event)
     }
+
+    /// Mark a history entry as delivered once the notifier thread has shown it.
+    pub fn mark_notified(&mut self, id: &str, timestamp: DateTime<Local>) {
+        if let Some(ev) = self
+            .history
+            .iter_mut()
+            .find(|ev| ev.id == id && ev.timestamp == timestamp)
+        {
+            ev.notified = true;
+        }
+    }
 }
 
-fn send_desktop_notification(title: &str, body: &str, severity: Severity) -> bool {
+/// Bundle identifier used for macOS notifications (matches `Disk Monitor.app`).
+#[cfg(target_os = "macos")]
+const MACOS_BUNDLE_ID: &str = "com.solutionscay.disk-monitor";
+
+/// One-time setup for desktop notifications. Call it before the first notification,
+/// off the UI thread.
+///
+/// On macOS, notify-rust otherwise resolves the sending app with an AppleScript lookup of an
+/// app named `use_default`. That lookup makes macOS show a modal "Choose Application" dialog
+/// and blocks until the user answers it. Setting the application first skips the lookup for
+/// the rest of the process, even if the bundle id is not registered (for example when the
+/// bare binary runs via `cargo run`). On other platforms this does nothing.
+pub fn init_desktop_notifications() {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = notify_rust::set_application(MACOS_BUNDLE_ID) {
+        eprintln!("disk-monitor: notifications will use the default sender: {err}");
+    }
+}
+
+pub fn send_desktop_notification(title: &str, body: &str, severity: Severity) -> bool {
     let urgency = match severity {
         Severity::Critical => Urgency::Critical,
         Severity::Warning => Urgency::Normal,
@@ -196,14 +221,18 @@ fn send_desktop_notification(title: &str, body: &str, severity: Severity) -> boo
         Severity::Ok => "drive-harddisk",
     };
 
-    Notification::new()
+    let mut notification = Notification::new();
+    notification
         .appname("Disk Monitor")
         .summary(title)
         .body(body)
-        .icon(icon)
-        .urgency(urgency)
-        .show()
-        .is_ok()
+        .icon(icon);
+    // `urgency` is only available on XDG (Linux/BSD) notification backends.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    notification.urgency(urgency);
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = urgency;
+    notification.show().is_ok()
 }
 
 #[cfg(test)]
@@ -258,5 +287,41 @@ mod tests {
         let third = engine.evaluate(&make_snap(Severity::Critical, 92.0), &cfg);
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn evaluate_defers_delivery_to_mark_notified() {
+        let mut engine = AlertEngine::new();
+        let mut cfg = AppConfig::default();
+        // Notifications enabled: evaluate must still not send them itself.
+        cfg.desktop_notifications = true;
+
+        let snap = ScanSnapshot {
+            scanned_at: Local::now(),
+            duration_ms: 1,
+            disks: vec![DiskReport {
+                name: "Macintosh HD".into(),
+                mount_point: "/".into(),
+                file_system: "apfs".into(),
+                total_bytes: 100,
+                available_bytes: 15,
+                used_bytes: 85,
+                used_percent: 85.0,
+                severity: Severity::Warning,
+            }],
+            targets: Vec::new(),
+        };
+
+        let fired = engine.evaluate(&snap, &cfg);
+        assert_eq!(fired.len(), 1);
+        assert!(!fired[0].notified);
+        assert!(!engine.history()[0].notified);
+
+        // A different timestamp must not match.
+        engine.mark_notified(&fired[0].id, fired[0].timestamp - chrono::Duration::seconds(1));
+        assert!(!engine.history()[0].notified);
+
+        engine.mark_notified(&fired[0].id, fired[0].timestamp);
+        assert!(engine.history()[0].notified);
     }
 }
