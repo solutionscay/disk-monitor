@@ -38,6 +38,7 @@ fn main() {
         config,
         snapshot: None,
         scanning: true,
+        scan_started_at: Some(std::time::Instant::now()),
         alerts: AlertEngine::new(),
         status_message: None,
         tray: Some(tray),
@@ -83,6 +84,14 @@ fn main() {
                         && guard.reload_config_if_changed()
                     {
                         guard.trigger_scan();
+                    }
+
+                    // While a scan runs, redraw once a second so the footer timer moves.
+                    if ticks % 4 == 0
+                        && let Ok(guard) = shared_poll.lock()
+                        && guard.scanning
+                    {
+                        guard.bump();
                     }
 
                     // Drain tray commands.
@@ -221,6 +230,7 @@ fn spawn_background_scanner(
                 let mut guard = shared.lock().unwrap();
                 guard.reload_config_if_changed();
                 guard.scanning = true;
+                guard.scan_started_at = Some(std::time::Instant::now());
                 guard.bump();
                 guard.config.clone()
             };
@@ -242,6 +252,7 @@ fn spawn_background_scanner(
                 }
                 state.snapshot = Some(snapshot);
                 state.scanning = false;
+                state.scan_started_at = None;
                 state.bump();
                 if state.config.desktop_notifications {
                     fired

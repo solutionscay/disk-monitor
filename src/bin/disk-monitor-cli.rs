@@ -4,7 +4,8 @@ use disk_monitor::config::{
     detect_default_project_roots,
 };
 use disk_monitor::scanner::{
-    ScanOptions, ScanSnapshot, Severity, display_path, format_bytes, latest_snapshot_path,
+    ScanIssue, ScanIssueKind, ScanOptions, ScanSnapshot, Severity, display_path, format_bytes,
+    latest_snapshot_path,
     load_latest_snapshot, run_scan_with_options, save_latest_snapshot,
 };
 use serde::Serialize;
@@ -23,6 +24,30 @@ struct CliReport {
     summary: CliSummary,
     disks: Vec<CliDisk>,
     targets: Vec<CliTarget>,
+    /// Project roots that are missing or cannot be read.
+    root_issues: Vec<CliIssue>,
+}
+
+#[derive(Serialize)]
+struct CliIssue {
+    path: String,
+    display_path: String,
+    kind: ScanIssueKind,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+impl From<&ScanIssue> for CliIssue {
+    fn from(i: &ScanIssue) -> Self {
+        Self {
+            path: i.path.display().to_string(),
+            display_path: display_path(&i.path),
+            kind: i.kind,
+            message: i.message.clone(),
+            hint: i.hint.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -32,6 +57,10 @@ struct CliSummary {
     active_alert_count: usize,
     worst_severity: Severity,
     over_threshold_target_ids: Vec<String>,
+    /// Paths that could not be read (targets and project roots). Sizes under them are missing.
+    unreadable_count: usize,
+    /// Distinct actions that would let the scanner read those paths.
+    permission_hints: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -63,6 +92,8 @@ struct CliTarget {
     severity: Severity,
     match_count: usize,
     hits: Vec<CliHit>,
+    unreadable_count: usize,
+    unreadable: Vec<CliIssue>,
 }
 
 #[derive(Serialize)]
@@ -771,6 +802,8 @@ fn emit_snapshot(
                         .map(|m| now.signed_duration_since(m).num_days().max(0)),
                 })
                 .collect(),
+            unreadable_count: t.unreadable_count,
+            unreadable: t.unreadable.iter().map(CliIssue::from).collect(),
         })
         .collect();
 
@@ -794,9 +827,12 @@ fn emit_snapshot(
             active_alert_count: snapshot.active_alert_count(),
             worst_severity: snapshot.worst_severity(),
             over_threshold_target_ids,
+            unreadable_count: snapshot.unreadable_count(),
+            permission_hints: snapshot.permission_hints(),
         },
         disks,
         targets,
+        root_issues: snapshot.root_issues.iter().map(CliIssue::from).collect(),
     };
 
     if json {
@@ -840,7 +876,7 @@ fn print_human_report(report: &CliReport) {
         println!("  (no watch targets configured; run `disk-monitor-cli config status`)");
     }
     for t in &report.targets {
-        if t.total_bytes == 0 && t.severity == Severity::Ok {
+        if t.total_bytes == 0 && t.severity == Severity::Ok && t.unreadable_count == 0 {
             continue;
         }
         println!(
@@ -858,6 +894,27 @@ fn print_human_report(report: &CliReport) {
                 .map(|d| format!("{d}d ago"))
                 .unwrap_or_else(|| "unknown".into());
             println!("      {:>9}  ({:<8})  {}", h.human, age, h.display_path);
+        }
+        if t.unreadable_count > 0 {
+            println!(
+                "      ! {} path{} could not be read (not counted), e.g. {}",
+                t.unreadable_count,
+                if t.unreadable_count == 1 { "" } else { "s" },
+                t.unreadable
+                    .first()
+                    .map(|i| i.display_path.as_str())
+                    .unwrap_or("?")
+            );
+        }
+    }
+
+    if !report.root_issues.is_empty() || report.summary.unreadable_count > 0 {
+        println!("\nUNREADABLE PATHS ({})", report.summary.unreadable_count);
+        for i in &report.root_issues {
+            println!("  project root {}: {}", i.display_path, i.message);
+        }
+        for hint in &report.summary.permission_hints {
+            println!("  -> {hint}");
         }
     }
 }
