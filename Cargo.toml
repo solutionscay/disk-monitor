@@ -3,6 +3,7 @@ name = "disk-monitor"
 version = "0.1.0"
 edition = "2024"
 description = "Lightweight background GPUI disk and developer artifact monitor with threshold alerts"
+license = "MIT"
 
 [dependencies]
 gpui-kit = "1"
