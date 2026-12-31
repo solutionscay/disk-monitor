@@ -1074,6 +1074,18 @@ impl DiskMonitorView {
                                                 .text_color(c(TEXT_2))
                                                 .child(display_path(&hit.path)),
                                         )
+                                        .when_some(hit.source.as_ref(), |row, source| {
+                                            let age = hit
+                                                .measured_at
+                                                .map(disk_monitor::docker::age_text)
+                                                .unwrap_or_else(|| "unknown".into());
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(c(TEXT_3))
+                                                    .child(format!("{source}, {age}")),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .flex_none()

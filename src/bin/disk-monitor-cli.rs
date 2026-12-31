@@ -110,6 +110,11 @@ struct CliHit {
     human: String,
     modified_at: Option<DateTime<Local>>,
     age_days: Option<i64>,
+    /// Set when the size comes from another tool, for example "docker system df".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measured_at: Option<DateTime<Local>>,
 }
 
 fn main() {
@@ -153,6 +158,11 @@ fn main() {
             let limit = parse_usize_flag(&args, "--limit");
             let configured = AppConfig::is_configured();
             let config = AppConfig::load();
+            // The Docker size comes from a cache that the app keeps fresh. This flag measures
+            // it now instead; that can take many seconds.
+            if has_flag(&args, "--docker-refresh") {
+                disk_monitor::docker::refresh_now();
+            }
             let snapshot = run_scan_with_options(
                 &config,
                 ScanOptions {
@@ -829,6 +839,8 @@ fn emit_snapshot(
                     age_days: h
                         .modified_at
                         .map(|m| now.signed_duration_since(m).num_days().max(0)),
+                    source: h.source.clone(),
+                    measured_at: h.measured_at,
                 })
                 .collect(),
             unreadable_count: t.unreadable_count,
@@ -926,13 +938,28 @@ fn print_human_report(report: &CliReport) {
             note_suffix(&t.notes)
         );
         for h in t.hits.iter().take(5) {
+            if let Some(source) = &h.source {
+                let age = h
+                    .measured_at
+                    .map(disk_monitor::docker::age_text)
+                    .unwrap_or_else(|| "unknown".into());
+                println!(
+                    "      {:>9}  {}  (from {source}, measured {age})",
+                    h.human, h.display_path
+                );
+                continue;
+            }
             let age = h
                 .age_days
                 .map(|d| format!("{d}d ago"))
                 .unwrap_or_else(|| "unknown".into());
             println!("      {:>9}  ({:<8})  {}", h.human, age, h.display_path);
         }
-        if t.unreadable_count > 0 {
+        // A size from another tool (Docker) that is missing or old: say why.
+        for i in t.unreadable.iter().filter(|i| i.kind == ScanIssueKind::Other) {
+            println!("      ! {}", i.message);
+        }
+        if t.unreadable.iter().any(|i| i.kind != ScanIssueKind::Other) {
             println!(
                 "      ! {} path{} could not be read (not counted), e.g. {}",
                 t.unreadable_count,
@@ -1315,6 +1342,8 @@ OPTIONS:
   --alerts-only      Include only disks/targets currently at warning or critical
   --all              Include disabled watch targets in output
   --limit <N>        Limit individual matched paths returned per target (default: all)
+  --docker-refresh   scan: ask the Docker daemon for its size now (can take many
+                     seconds), instead of the size the app measured last
   -h, --help         Show this help"
     );
 }

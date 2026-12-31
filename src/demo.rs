@@ -209,6 +209,8 @@ pub fn snapshot(cfg: &AppConfig) -> ScanSnapshot {
                             path: home(rel),
                             bytes: (gb * GB) as u64,
                             modified_at: Some(now - Duration::days(*days)),
+                            source: None,
+                            measured_at: None,
                         })
                         .collect()
                 })

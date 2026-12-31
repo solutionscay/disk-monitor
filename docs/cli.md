@@ -8,6 +8,7 @@
 disk-monitor-cli scan                  # do a scan and show a table
 disk-monitor-cli scan --json           # do a scan and show JSON
 disk-monitor-cli scan --alerts-only    # show only items at warning or critical
+disk-monitor-cli scan --docker-refresh # ask the Docker daemon for its size now (Linux)
 disk-monitor-cli latest --json         # show the last scan of the app
 disk-monitor-cli targets --json        # show targets, limits and project folders
 ```
