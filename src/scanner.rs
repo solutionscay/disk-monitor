@@ -769,6 +769,7 @@ mod tests {
         fs::create_dir_all(&nested_target).unwrap();
         fs::write(target_dir.join("a.bin"), vec![0u8; 4096]).unwrap();
         fs::write(nested_target.join("b.bin"), vec![0u8; 2048]).unwrap();
+        let expected = on_disk(&target_dir.join("a.bin")) + on_disk(&nested_target.join("b.bin"));
 
         let hits = scan_project_patterns(
             std::slice::from_ref(&base),
@@ -777,10 +778,15 @@ mod tests {
             &mut IssueLog::default(),
         );
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].bytes, 6144);
+        assert_eq!(hits[0].bytes, expected);
         assert!(hits[0].modified_at.is_some());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// What the scanner counts for one file (allocated size on Unix).
+    fn on_disk(path: &Path) -> u64 {
+        disk_usage(&fs::symlink_metadata(path).unwrap())
     }
 
     #[cfg(unix)]
@@ -812,6 +818,7 @@ mod tests {
         fs::create_dir_all(&locked).unwrap();
         fs::write(target_dir.join("ok.bin"), vec![0u8; 1024]).unwrap();
         fs::write(locked.join("secret.bin"), vec![0u8; 4096]).unwrap();
+        let expected = on_disk(&target_dir.join("ok.bin"));
         chmod(&locked, 0o000);
 
         let mut issues = IssueLog::default();
@@ -822,7 +829,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
 
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].bytes, 1024, "only the readable file is counted");
+        assert_eq!(hits[0].bytes, expected, "only the readable file is counted");
         assert_eq!(issues.count, 1);
         assert_eq!(issues.kept[0].path, locked);
         assert_eq!(issues.kept[0].kind, ScanIssueKind::PermissionDenied);
