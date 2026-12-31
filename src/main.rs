@@ -342,6 +342,15 @@ fn spawn_background_scanner(
                 guard.config.clone()
             };
 
+            // Docker storage needs the daemon, which can be slow: measure it in the
+            // background, and scan again when the new size is in the cache.
+            if docker_needs_daemon(&cfg) {
+                let rescan = shared.lock().unwrap().scan_trigger.clone();
+                disk_monitor::docker::refresh_in_background(disk_monitor::docker::MAX_AGE, move || {
+                    let _ = rescan.send(());
+                });
+            }
+
             let snapshot = run_scan_with_options(
                 &cfg,
                 ScanOptions {
@@ -386,6 +395,16 @@ fn spawn_background_scanner(
             }
         })
         .expect("failed to spawn scanner thread");
+}
+
+/// True if an enabled target watches the Docker root and only the daemon can measure it.
+fn docker_needs_daemon(cfg: &disk_monitor::config::AppConfig) -> bool {
+    cfg.targets.iter().filter(|t| t.enabled).any(|t| match &t.kind {
+        disk_monitor::config::WatchKind::Paths { paths } => paths.iter().any(|p| {
+            disk_monitor::docker::needs_daemon(std::path::Path::new(p))
+        }),
+        _ => false,
+    })
 }
 
 fn format_tray_summary(snap: &ScanSnapshot) -> String {

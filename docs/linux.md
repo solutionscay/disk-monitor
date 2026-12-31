@@ -67,6 +67,20 @@ To keep a disk in the list but stop its alerts, turn off its watch:
 disk-monitor-cli config disk /boot/efi --disable
 ```
 
-## Folders that need root
+## Docker storage
 
-Only root can read `/var/lib/docker`. Membership in the `docker` group does not change this. Thus the `containers` target cannot measure Docker storage. Use `docker system df` to see it, and turn off the target if you do not use Podman. Rootless Podman storage is in `~/.local/share/containers`, and the app can read it.
+Only root can read `/var/lib/docker`. Membership in the `docker` group does not change this. Thus the `containers` target gets the Docker size from the Docker daemon, with `docker system df`. The size is the total of images, containers, local volumes and the build cache. It counts toward the limit of the target, so it can send an alert.
+
+The daemon can be slow to answer. Thus the app asks it in the background, at most one time in 10 minutes, and stops the command after 60 seconds. A scan uses the last size and never waits for the daemon. The target shows where the size comes from and how old it is.
+
+If the app cannot get a size, the target shows the reason in place of a size:
+
+- The `docker` command is not installed.
+- The daemon does not run or cannot be reached.
+- Your user cannot use the daemon. Add it to the `docker` group, then log in again.
+
+If a check fails after a good check, the target keeps the old size and shows the error with it.
+
+The CLI uses the size that the app measured last. To measure it now, use `disk-monitor-cli scan --docker-refresh`. This can take many seconds.
+
+Rootless Podman storage is in `~/.local/share/containers`, and the app can read it.

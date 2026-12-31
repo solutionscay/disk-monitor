@@ -48,6 +48,13 @@ pub struct TargetHit {
     pub path: PathBuf,
     pub bytes: u64,
     pub modified_at: Option<DateTime<Local>>,
+    /// Where the size comes from when the scanner did not measure the folder itself,
+    /// for example "docker system df".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// When that source measured the size. A cached value can be old.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_at: Option<DateTime<Local>>,
 }
 
 /// Why a path could not be measured.
@@ -100,6 +107,18 @@ impl IssueLog {
                 kind,
                 message: err.to_string(),
                 hint: permission_hint(path, kind, is_privacy_block(err)),
+            });
+        }
+    }
+
+    fn record(&mut self, path: &Path, kind: ScanIssueKind, message: String, hint: Option<String>) {
+        self.count += 1;
+        if self.kept.len() < MAX_ISSUES_KEPT {
+            self.kept.push(ScanIssue {
+                path: path.to_path_buf(),
+                kind,
+                message,
+                hint,
             });
         }
     }
@@ -570,16 +589,54 @@ fn scan_explicit_paths(paths: &[String], issues: &mut IssueLog) -> Vec<TargetHit
         if !seen.insert(canon) {
             continue;
         }
+        if crate::docker::needs_daemon(&expanded) {
+            docker_size_from_cache(&expanded, &mut hits, issues);
+            continue;
+        }
         let (bytes, modified_at) = measure_dir(&expanded, issues);
         if bytes > 0 {
             hits.push(TargetHit {
                 path: expanded,
                 bytes,
                 modified_at,
+                source: None,
+                measured_at: None,
             });
         }
     }
     hits
+}
+
+/// Add the Docker size that the daemon gave (see [`crate::docker`]), or say why there is none.
+/// This reads only the cache file, so a slow daemon never makes a scan wait.
+fn docker_size_from_cache(path: &Path, hits: &mut Vec<TargetHit>, issues: &mut IssueLog) {
+    let cache = crate::docker::read_cache();
+    if let Some(usage) = &cache.usage {
+        hits.push(TargetHit {
+            path: path.to_path_buf(),
+            bytes: usage.bytes,
+            modified_at: None,
+            source: Some("docker system df".into()),
+            measured_at: Some(usage.measured_at),
+        });
+    }
+    let refresh_hint = "The app measures it in the background every 10 min. \
+                        From the CLI, run: disk-monitor-cli scan --docker-refresh";
+    if let Some(err) = &cache.error {
+        let message = if cache.usage.is_some() {
+            format!("The last Docker size check failed, so the size shown is old. {err}")
+        } else {
+            err.clone()
+        };
+        issues.record(path, ScanIssueKind::Other, message, Some(refresh_hint.into()));
+    } else if cache.usage.is_none() {
+        let message = if crate::docker::is_refreshing() {
+            "Docker storage is being measured with docker system df.".to_string()
+        } else {
+            "Docker storage is not measured yet.".to_string()
+        };
+        issues.record(path, ScanIssueKind::Other, message, Some(refresh_hint.into()));
+    }
 }
 
 fn scan_project_patterns(
@@ -628,6 +685,8 @@ fn scan_project_patterns(
                         path,
                         bytes,
                         modified_at,
+                        source: None,
+                        measured_at: None,
                     });
                 }
             }
