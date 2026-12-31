@@ -16,7 +16,24 @@ A small, read-only GPUI desktop app for developers that monitors all mounted dis
   - Closing the window keeps the monitor running in the background (configurable).
   - Fires native desktop notifications with cooldown throttling and escalation detection (Warning -> Critical), plus an in-app **Alerts** history log.
 
-## Running
+## Install on macOS
+
+```bash
+scripts/install-macos.sh --start          # add --login-item to start it at login
+```
+
+The script builds the release binaries and installs:
+
+- `~/Applications/Disk Monitor.app`: the GUI, bundle id `com.solutionscay.disk-monitor`.
+- `~/.cargo/bin/disk-monitor-cli`: the CLI.
+
+Run it again after each `git pull` to update. The bundle is signed ad hoc with a designated requirement on its bundle id, so the privacy permissions you give stay valid after a rebuild.
+
+**Permissions.** The scanner reads your project roots and caches. macOS may ask once for access to Documents, Desktop, Downloads or removable volumes, depending on where your project roots are. While a prompt is open, the scan waits for your answer. To measure the Trash, add the app to System Settings → Privacy & Security → Full Disk Access.
+
+**Tray.** The tray icon uses the Linux StatusNotifierItem protocol and does not appear on macOS. Closing the window with *run in background* on keeps the scanner running with no window. Open the app again or quit it with `pkill -f "Disk Monitor.app"`.
+
+## Running from source
 
 ```bash
 # Launch the compact GPUI window (closes to tray by default)
@@ -37,7 +54,7 @@ disk-monitor-cli scan --json
 # Compact human-readable terminal report
 disk-monitor-cli scan
 
-# Read the background app's cached latest scan (~/.cache/disk-monitor/latest.json)
+# Read the background app's cached latest scan (see Configuration for the path)
 disk-monitor-cli latest --json
 
 # List configured watch targets, thresholds, and project roots
@@ -50,8 +67,11 @@ disk-monitor-cli targets --json
 
 Settings are saved automatically to:
 
-```text
-~/.config/disk-monitor/config.toml
-```
+| Platform | Config | Latest scan cache |
+| --- | --- | --- |
+| Linux | `~/.config/disk-monitor/config.toml` | `~/.cache/disk-monitor/latest.json` |
+| macOS | `~/Library/Application Support/com.solutionscay.disk-monitor/config.toml` | `~/Library/Caches/com.solutionscay.disk-monitor/latest.json` |
 
-You can edit settings either from the **Settings** tab in the UI or directly in `config.toml`.
+`disk-monitor-cli config status` prints the paths in use.
+
+You can edit settings from the **Settings** tab in the UI, with `disk-monitor-cli config`, or directly in `config.toml`. The running app picks up changes to the file within a few seconds and rescans.
