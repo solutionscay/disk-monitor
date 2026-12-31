@@ -1,6 +1,9 @@
-use disk_monitor::scanner::Severity;
-use ksni::blocking::TrayMethods;
-use std::sync::mpsc::Sender;
+//! The tray: a StatusNotifierItem on Linux (ksni), a menu bar item on macOS.
+
+#[cfg(target_os = "macos")]
+pub use macos::TrayController;
+#[cfg(not(target_os = "macos"))]
+pub use linux::TrayController;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -8,6 +11,20 @@ pub enum TrayCommand {
     ScanNow,
     Quit,
 }
+
+/// What the tray is called on this platform, for UI text.
+pub const TRAY_NAME: &str = if cfg!(target_os = "macos") {
+    "menu bar"
+} else {
+    "tray"
+};
+
+#[cfg(not(target_os = "macos"))]
+mod linux {
+use super::TrayCommand;
+use disk_monitor::scanner::Severity;
+use ksni::blocking::TrayMethods;
+use std::sync::mpsc::Sender;
 
 struct DiskMonitorTray {
     tx: Sender<TrayCommand>,
@@ -101,4 +118,12 @@ impl TrayController {
             });
         }
     }
+
+    /// Nothing to do on Linux: ksni runs on its own thread.
+    pub fn install_on_main_thread(&self) {}
+    pub fn apply_pending(&self) {}
 }
+}
+
+#[cfg(target_os = "macos")]
+mod macos;

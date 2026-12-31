@@ -59,7 +59,7 @@ USAGE:
   disk-monitor [--background] [--demo] [--tab <tab>] [--expand <ids>]
 
 OPTIONS:
-  -b, --background   Start without a window (Linux tray)
+  -b, --background   Start without a window (menu bar on macOS, tray on Linux)
   --demo             Show made-up data; scan nothing, read and write no files
   --tab <tab>        Start on overview, targets, alerts or settings
   --expand <ids>     Open rows at start: target ids and disk:<mount>, comma-separated
@@ -92,7 +92,9 @@ OPTIONS:
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
     let generation = Arc::new(AtomicU64::new(0));
 
+    let reopen_tx = tray_tx.clone();
     let tray = Arc::new(TrayController::spawn(tray_tx));
+    let tray_main = tray.clone();
 
     let shared = Arc::new(Mutex::new(SharedMonitor {
         config,
@@ -115,10 +117,14 @@ OPTIONS:
         spawn_background_scanner(shared.clone(), scan_rx, notify_tx);
     }
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx: &mut App| {
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    // macOS: a click on the Dock icon (or opening the app again) shows the window.
+    app.on_reopen(move |_| {
+        let _ = reopen_tx.send(TrayCommand::ShowWindow);
+    });
+    app.run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            tray_main.install_on_main_thread();
             Theme::change(ThemeMode::Dark, None, cx);
             ui::harbor::install(cx);
 
@@ -134,6 +140,7 @@ OPTIONS:
             let window_poll = active_window.clone();
             let mut last_seen_gen = generation.load(Ordering::Relaxed);
             let mut ticks: u64 = 0;
+            let tray_poll = tray_main.clone();
 
             cx.spawn(async move |cx| {
                 loop {
@@ -141,6 +148,7 @@ OPTIONS:
                         .timer(Duration::from_millis(250))
                         .await;
                     ticks = ticks.wrapping_add(1);
+                    tray_poll.apply_pending();
 
                     // Every 2 s, pick up config.toml changes made outside the app (CLI, agents)
                     // and rescan with them right away.
