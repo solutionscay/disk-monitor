@@ -36,17 +36,19 @@ If the script finds no identity, it signs the bundle ad hoc. Then macOS asks for
 
 ## Permissions
 
-The scanner reads your project folders and caches. macOS can ask one time for access to Documents, Desktop, Downloads or removable volumes. The scan waits until you answer.
+The scanner reads your project folders and caches. macOS can ask one time for access to Documents, Desktop, Downloads or removable volumes. A watch target in another app's data, for example OrbStack in `~/Library/Group Containers`, makes macOS ask for access to data from other apps. The scan waits until you answer.
 
-To measure the Trash, add the app in System Settings → Privacy & Security → Full Disk Access.
+To measure the Trash and the protected parts of `~/Library/Caches`, add the app in System Settings → Privacy & Security → Full Disk Access.
 
-## No tray icon
+## Notifications
 
-The tray icon is for Linux only. On macOS, when you close the window with `run_in_background = true`, the scanner continues to run with no window. To show the window, open the app again. To stop the app, use this command:
+At the first alert, macOS asks if Disk Monitor can send notifications. Click **Allow**. If you clicked **Don't Allow**, turn on notifications in System Settings → Notifications → Disk Monitor. Notifications need the app bundle. `cargo run` of the bare binary cannot send them.
 
-```bash
-pkill -f "Disk Monitor.app"
-```
+## Menu bar
+
+The app shows a drive symbol in the menu bar. The symbol changes to a triangle for a warning and to an octagon for a critical alert. The menu shows the status and has **Open Disk Monitor**, **Scan Now** and **Quit Disk Monitor**.
+
+When you close the window with `run_in_background = true`, the scanner continues to run. To show the window again, use the menu bar item or click the Dock icon.
 
 ## Screenshots
 
