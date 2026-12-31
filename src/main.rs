@@ -3,7 +3,7 @@ mod tray;
 mod ui;
 
 use alerts::{AlertEngine, AlertEvent};
-use disk_monitor::config::AppConfig;
+use disk_monitor::config::{AppConfig, ConfigFingerprint, config_path};
 use disk_monitor::scanner::{
     ScanOptions, ScanSnapshot, Severity, format_bytes, run_scan_with_options, save_latest_snapshot,
 };
@@ -25,6 +25,8 @@ type WindowSlot = Arc<Mutex<Option<(AnyWindowHandle, Entity<DiskMonitorView>)>>>
 fn main() {
     let start_in_background = std::env::args().any(|a| a == "--background" || a == "-b");
 
+    // Fingerprint before loading, so a write that races with startup is picked up later.
+    let config_fingerprint = ConfigFingerprint::of(&config_path());
     let config = AppConfig::load();
     let (scan_tx, scan_rx) = mpsc::channel::<()>();
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
@@ -41,6 +43,7 @@ fn main() {
         tray: Some(tray),
         scan_trigger: scan_tx,
         generation: generation.clone(),
+        config_fingerprint,
     }));
 
     let notify_tx = spawn_notifier(shared.clone());
@@ -64,12 +67,23 @@ fn main() {
             let shared_poll = shared.clone();
             let window_poll = active_window.clone();
             let mut last_seen_gen = generation.load(Ordering::Relaxed);
+            let mut ticks: u64 = 0;
 
             cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(250))
                         .await;
+                    ticks = ticks.wrapping_add(1);
+
+                    // Every 2 s, pick up config.toml changes made outside the app (CLI, agents)
+                    // and rescan with them right away.
+                    if ticks % 8 == 0
+                        && let Ok(mut guard) = shared_poll.lock()
+                        && guard.reload_config_if_changed()
+                    {
+                        guard.trigger_scan();
+                    }
 
                     // Drain tray commands.
                     while let Ok(cmd) = tray_rx.try_recv() {
@@ -205,6 +219,7 @@ fn spawn_background_scanner(
         .spawn(move || loop {
             let cfg = {
                 let mut guard = shared.lock().unwrap();
+                guard.reload_config_if_changed();
                 guard.scanning = true;
                 guard.bump();
                 guard.config.clone()
