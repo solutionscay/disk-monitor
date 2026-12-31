@@ -412,29 +412,50 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
             continue;
         }
 
-        let available = disk.available_space();
-        let used = total.saturating_sub(available);
-        let used_percent = (used as f64 / total as f64) * 100.0;
-
-        let mut report = DiskReport {
-            name: disk.name().to_string_lossy().to_string(),
-            mount_point: mount,
-            file_system: fs_type,
-            total_bytes: total,
-            available_bytes: available,
-            used_bytes: used,
-            used_percent,
-            severity: Severity::Ok,
-            watched: true,
-            warn_percent: None,
-            critical_percent: None,
-        };
-        classify_disk(&mut report, config);
-        reports.push(report);
+        reports.push(disk_report(
+            disk.name().to_string_lossy().to_string(),
+            mount,
+            fs_type,
+            total,
+            disk.available_space(),
+            config,
+        ));
     }
 
     sort_disks(&mut reports);
     reports
+}
+
+/// A disk's report from its measured size and free space, classified with the config.
+/// The live scan and demo mode both build disk reports here.
+pub fn disk_report(
+    name: String,
+    mount_point: String,
+    file_system: String,
+    total_bytes: u64,
+    available_bytes: u64,
+    config: &AppConfig,
+) -> DiskReport {
+    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    let mut report = DiskReport {
+        name,
+        mount_point,
+        file_system,
+        total_bytes,
+        available_bytes,
+        used_bytes,
+        used_percent: if total_bytes == 0 {
+            0.0
+        } else {
+            used_bytes as f64 / total_bytes as f64 * 100.0
+        },
+        severity: Severity::Ok,
+        watched: true,
+        warn_percent: None,
+        critical_percent: None,
+    };
+    classify_disk(&mut report, config);
+    report
 }
 
 /// Set a disk's watch, thresholds and severity from the config. Uses the measured
@@ -459,7 +480,8 @@ fn classify_disk(disk: &mut DiskReport, config: &AppConfig) {
     disk.critical_percent = Some(critical);
 }
 
-fn sort_disks(disks: &mut [DiskReport]) {
+/// The order of disks in a snapshot: worst first, then by mount point.
+pub fn sort_disks(disks: &mut [DiskReport]) {
     disks.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
@@ -478,13 +500,50 @@ fn target_severity(total_bytes: u64, threshold_bytes: u64) -> Severity {
     }
 }
 
-fn sort_targets(targets: &mut [TargetReport]) {
+/// The order of targets in a snapshot: enabled first, then worst, then largest.
+pub fn sort_targets(targets: &mut [TargetReport]) {
     targets.sort_by(|a, b| {
         b.enabled
             .cmp(&a.enabled)
             .then_with(|| b.severity.cmp(&a.severity))
             .then_with(|| b.total_bytes.cmp(&a.total_bytes))
     });
+}
+
+/// What a scan found for one enabled target.
+#[derive(Debug, Default)]
+pub struct TargetMeasurement {
+    /// The kept hits, largest first.
+    pub hits: Vec<TargetHit>,
+    /// Size and number of all hits, also those not kept.
+    pub total_bytes: u64,
+    pub match_count: usize,
+    pub unreadable_count: usize,
+    pub unreadable: Vec<ScanIssue>,
+}
+
+/// A target's report from its measurement, classified with its threshold. A disabled
+/// target gets an empty report. The live scan and demo mode both build reports here.
+pub fn target_report(target: &WatchTarget, measured: TargetMeasurement) -> TargetReport {
+    if !target.enabled {
+        return disabled_target_report(target);
+    }
+    let threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
+    TargetReport {
+        id: target.id.clone(),
+        name: target.name.clone(),
+        category: target.category.clone(),
+        description: target.description.clone(),
+        enabled: true,
+        total_bytes: measured.total_bytes,
+        threshold_bytes,
+        threshold_gb: target.threshold_gb,
+        match_count: measured.match_count,
+        top_hits: measured.hits,
+        severity: target_severity(measured.total_bytes, threshold_bytes),
+        unreadable_count: measured.unreadable_count,
+        unreadable: measured.unreadable,
+    }
 }
 
 fn disabled_target_report(target: &WatchTarget) -> TargetReport {
@@ -617,7 +676,6 @@ fn scan_single_target(
     pattern_result: Option<PatternResult>,
     max_hits: Option<usize>,
 ) -> TargetReport {
-    let threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
     if !target.enabled {
         return disabled_target_report(target);
     }
@@ -637,24 +695,16 @@ fn scan_single_target(
         }
     };
     let (hits, total_bytes, match_count) = collector.finish();
-
-    let severity = target_severity(total_bytes, threshold_bytes);
-
-    TargetReport {
-        id: target.id.clone(),
-        name: target.name.clone(),
-        category: target.category.clone(),
-        description: target.description.clone(),
-        enabled: true,
-        total_bytes,
-        threshold_bytes,
-        threshold_gb: target.threshold_gb,
-        match_count,
-        top_hits: hits,
-        severity,
-        unreadable_count: issues.count,
-        unreadable: issues.kept,
-    }
+    target_report(
+        target,
+        TargetMeasurement {
+            hits,
+            total_bytes,
+            match_count,
+            unreadable_count: issues.count,
+            unreadable: issues.kept,
+        },
+    )
 }
 
 fn scan_explicit_paths(paths: &[String], issues: &mut IssueLog) -> Vec<TargetHit> {

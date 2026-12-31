@@ -6,8 +6,8 @@
 use chrono::{Duration, Local};
 use disk_monitor::config::{AppConfig, NoteKind, NoteSubject, home_dir};
 use disk_monitor::scanner::{
-    BYTES_PER_GIB, DiskReport, ScanIssue, ScanIssueKind, ScanSnapshot, Severity, TargetHit,
-    TargetReport,
+    self, BYTES_PER_GIB, DiskReport, ScanIssue, ScanIssueKind, ScanSnapshot, TargetHit,
+    TargetMeasurement, TargetReport,
 };
 use std::path::PathBuf;
 
@@ -185,21 +185,22 @@ const TARGETS: &[FakeTarget] = &[
     },
 ];
 
-/// A made-up scan of the demo configuration. Disk severities follow the config's
-/// thresholds and per-disk settings, so toggling a disk's watch in the UI works.
+/// A made-up scan of the demo configuration. Demo mode supplies only the measurements;
+/// the reports, severities and order come from the scanner's shared code, so toggling a
+/// disk's watch or a threshold in the UI behaves as in a live scan.
 pub fn snapshot(cfg: &AppConfig) -> ScanSnapshot {
-    let disks = vec![
+    let mut disks = vec![
         disk(cfg, "/", "Macintosh HD", "apfs", 994.7, 0.874),
         disk(cfg, "/Volumes/Archive", "Archive", "exfat", 3726.0, 0.931),
         disk(cfg, "/Volumes/Studio SSD", "Studio SSD", "apfs", 1863.0, 0.412),
     ];
+    scanner::sort_disks(&mut disks);
 
     let now = Local::now();
     let mut targets: Vec<TargetReport> = cfg
         .targets
         .iter()
         .map(|t| {
-            let threshold_bytes = (t.threshold_gb * GB) as u64;
             let fake = TARGETS.iter().find(|f| f.id == t.id);
             let hits: Vec<TargetHit> = fake
                 .map(|f| {
@@ -223,7 +224,7 @@ pub fn snapshot(cfg: &AppConfig) -> ScanSnapshot {
                             path: home(rel),
                             kind: ScanIssueKind::PermissionDenied,
                             message: "Operation not permitted (os error 1)".into(),
-                            hint: disk_monitor::scanner::permission_hint(
+                            hint: scanner::permission_hint(
                                 &home(rel),
                                 ScanIssueKind::PermissionDenied,
                                 true,
@@ -232,43 +233,19 @@ pub fn snapshot(cfg: &AppConfig) -> ScanSnapshot {
                         .collect()
                 })
                 .unwrap_or_default();
-            let total: u64 = if t.enabled {
-                hits.iter().map(|h| h.bytes).sum()
-            } else {
-                0
-            };
-            let severity = if !t.enabled || threshold_bytes == 0 {
-                Severity::Ok
-            } else if total >= threshold_bytes * 2 {
-                Severity::Critical
-            } else if total >= threshold_bytes {
-                Severity::Warning
-            } else {
-                Severity::Ok
-            };
-            TargetReport {
-                id: t.id.clone(),
-                name: t.name.clone(),
-                category: t.category.clone(),
-                description: t.description.clone(),
-                enabled: t.enabled,
-                total_bytes: total,
-                threshold_bytes,
-                threshold_gb: t.threshold_gb,
-                match_count: if t.enabled { hits.len() } else { 0 },
-                top_hits: if t.enabled { hits } else { Vec::new() },
-                severity,
-                unreadable_count: if t.enabled { unreadable.len() } else { 0 },
-                unreadable: if t.enabled { unreadable } else { Vec::new() },
-            }
+            scanner::target_report(
+                t,
+                TargetMeasurement {
+                    total_bytes: hits.iter().map(|h| h.bytes).sum(),
+                    match_count: hits.len(),
+                    hits,
+                    unreadable_count: unreadable.len(),
+                    unreadable,
+                },
+            )
         })
         .collect();
-    targets.sort_by(|a, b| {
-        b.enabled
-            .cmp(&a.enabled)
-            .then_with(|| b.severity.cmp(&a.severity))
-            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
-    });
+    scanner::sort_targets(&mut targets);
 
     ScanSnapshot {
         scanned_at: now,
@@ -287,32 +264,40 @@ fn disk(
     total_gb: f64,
     used_fraction: f64,
 ) -> DiskReport {
-    let settings = cfg.disk_settings(mount);
-    let warn = settings.warn_percent.unwrap_or(cfg.disk_warn_percent);
-    let critical = settings.critical_percent.unwrap_or(cfg.disk_critical_percent);
     let total = (total_gb * GB) as u64;
     let used = (total as f64 * used_fraction) as u64;
-    let pct = used_fraction * 100.0;
-    let severity = if !settings.enabled {
-        Severity::Ok
-    } else if pct >= critical as f64 {
-        Severity::Critical
-    } else if pct >= warn as f64 {
-        Severity::Warning
-    } else {
-        Severity::Ok
-    };
-    DiskReport {
-        name: name.into(),
-        mount_point: mount.into(),
-        file_system: fs.into(),
-        total_bytes: total,
-        available_bytes: total - used,
-        used_bytes: used,
-        used_percent: pct,
-        severity,
-        watched: settings.enabled,
-        warn_percent: Some(warn),
-        critical_percent: Some(critical),
+    scanner::disk_report(name.into(), mount.into(), fs.into(), total, total - used, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review finding 13: demo reports come from the scanner's shared code, so a demo
+    /// snapshot reclassified after threshold edits equals a fresh demo snapshot.
+    #[test]
+    fn demo_and_reclassify_agree() {
+        let mut cfg = config();
+        let mut snap = snapshot(&cfg);
+        cfg.disk_warn_percent = 40;
+        cfg.disk_critical_percent = 88;
+        for t in &mut cfg.targets {
+            t.threshold_gb = (t.threshold_gb / 3.0).max(0.1);
+        }
+        assert!(scanner::reclassify(&mut snap, &cfg));
+        let fresh = snapshot(&cfg);
+        let key = |s: &ScanSnapshot| {
+            (
+                s.disks.iter().map(|d| (d.mount_point.clone(), d.severity)).collect::<Vec<_>>(),
+                s.targets
+                    .iter()
+                    .map(|t| (t.id.clone(), t.enabled, t.severity, t.total_bytes))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(key(&snap), key(&fresh));
+        // The new thresholds changed something, so the test means something.
+        assert_ne!(key(&snap), key(&snapshot(&config())));
     }
 }
+
