@@ -28,7 +28,7 @@ use gpui_kit::{
 };
 use harbor::*;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -115,6 +115,8 @@ pub struct DiskMonitorView {
     new_target_mode: NewTargetMode,
     new_target_threshold_gb: f64,
     form_feedback: Option<String>,
+    /// Notes per subject, for the row badges. Built once per config version.
+    note_counts: Option<(Arc<AppConfig>, HashMap<NoteSubject, usize>)>,
 }
 
 impl DiskMonitorView {
@@ -160,6 +162,7 @@ impl DiskMonitorView {
             new_target_mode: NewTargetMode::Path,
             new_target_threshold_gb: 2.0,
             form_feedback: None,
+            note_counts: None,
         };
         if let Some(subject) = initial.compose.as_deref().map(parse_subject_ref) {
             let demo = view.shared.lock().map(|g| g.demo).unwrap_or(false);
@@ -476,6 +479,29 @@ impl DiskMonitorView {
         cx.notify();
     }
 
+    /// Count the notes per subject, once for each new config.
+    fn refresh_note_counts(&mut self, config: &Arc<AppConfig>) {
+        if self
+            .note_counts
+            .as_ref()
+            .is_some_and(|(seen, _)| Arc::ptr_eq(seen, config))
+        {
+            return;
+        }
+        let mut counts = HashMap::new();
+        for note in &config.notes {
+            *counts.entry(note.subject.clone()).or_insert(0) += 1;
+        }
+        self.note_counts = Some((config.clone(), counts));
+    }
+
+    fn note_count(&self, subject: &NoteSubject) -> usize {
+        self.note_counts
+            .as_ref()
+            .and_then(|(_, counts)| counts.get(subject).copied())
+            .unwrap_or(0)
+    }
+
     /// Notes on one disk or target. Edit and Add note open the note dialog.
     fn render_notes_panel(
         &self,
@@ -483,7 +509,8 @@ impl DiskMonitorView {
         config: &AppConfig,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let notes: Vec<Note> = config.notes_for(subject).into_iter().cloned().collect();
+        // Only open rows get here: sort the borrowed notes for this subject.
+        let notes: Vec<&Note> = config.notes_for(subject);
         let key = match subject {
             NoteSubject::Disk(m) => format!("disk-{m}"),
             NoteSubject::Target(id) => format!("target-{id}"),
@@ -516,14 +543,14 @@ impl DiskMonitorView {
         );
 
         for note in notes {
-            panel = panel.child(self.render_note(&note, cx));
+            panel = panel.child(self.render_note(note, cx));
         }
         panel.into_any_element()
     }
 
     fn render_note(&self, note: &Note, cx: &mut Context<Self>) -> AnyElement {
         let id = note.id.clone();
-        let edit_note = note.clone();
+        let edit_id = note.id.clone();
         let mut byline = format!("{} · {}", note.kind.as_str(), note.updated_at.format("%Y-%m-%d %H:%M"));
         if !note.author.is_empty() {
             byline.push_str(" · ");
@@ -558,12 +585,13 @@ impl DiskMonitorView {
                             .ghost()
                             .label("Edit")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_note_form(
-                                    edit_note.subject.clone(),
-                                    Some(edit_note.clone()),
-                                    window,
-                                    cx,
-                                );
+                                // Fetch the note as it is now; it may have changed.
+                                let note = this.shared.lock().ok().and_then(|g| {
+                                    g.config.notes.iter().find(|n| n.id == edit_id).cloned()
+                                });
+                                if let Some(note) = note {
+                                    this.open_note_form(note.subject.clone(), Some(note), window, cx);
+                                }
                             })),
                     )
                     ,
@@ -590,7 +618,7 @@ impl DiskMonitorView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let subject = NoteSubject::disk(&disk.mount_point);
-        let note_count = config.notes_for(&subject).len();
+        let note_count = self.note_count(&subject);
         let expanded = self.expanded_disks.contains(&disk.mount_point);
         let mount = disk.mount_point.clone();
         let reason = (!disk.watched)
@@ -971,7 +999,7 @@ impl DiskMonitorView {
                     0.0
                 };
                 let subject = NoteSubject::target(&target.id);
-                let note_count = config.notes_for(&subject).len();
+                let note_count = self.note_count(&subject);
                 let name_color = if target.enabled { TEXT } else { TEXT_DIM };
 
                 v_flex()
@@ -1549,6 +1577,7 @@ impl Render for DiskMonitorView {
                 guard.scan_started_at,
             )
         };
+        self.refresh_note_counts(&config);
         let long_scan_secs = scan_started_at
             .map(|t| t.elapsed().as_secs())
             .filter(|secs| scanning && *secs >= LONG_SCAN_SECS);
