@@ -1,6 +1,6 @@
 # Disk Monitor
 
-Disk Monitor is a desktop app for developers. It monitors the mounted disks and the folders that developer tools fill: build output, package caches, toolchains, container storage and model caches. When a disk or a folder is larger than its limit, the app sends a desktop notification.
+Disk Monitor is a desktop app for developers. It monitors the mounted disks and the folders that developer tools fill: build output, package caches, toolchains, container storage and model caches. When a disk or a folder is larger than the limit that you set, the app sends a desktop notification. There are no built-in limits.
 
 Disk Monitor is read-only. It does not delete, move or change your files.
 
@@ -23,15 +23,15 @@ It runs on Linux and macOS. A command-line tool, `disk-monitor-cli`, uses the sa
 
 ## What it does
 
-- Disks: It shows the total, used and free space of each physical file system. It sends a warning and a critical alert at the percentages that you set. You can turn off the watch for one disk, or give it its own percentages.
-- Targets: It measures these folders and sends an alert when one is larger than its limit in GB:
+- Disks: It shows the total, used and free space of each physical file system. It sends a warning and a critical alert at the percentages that you set. Until you set them, it sends no disk alert. You can turn off the watch for one disk, or give it its own percentages.
+- Targets: It measures these folders and sends an alert when one is larger than the limit in GB that you set for it. The presets have no limits. A target or disk without a limit is measured and shown with **No limit set**, and it never alerts.
   - In your project folders: Rust `target/`, `node_modules/`, web build caches (`.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`) and Python environments (`.venv`, `venv`, `__pycache__`, `.pytest_cache`).
   - Global caches: Cargo, Rustup, npm, pnpm, Yarn, Bun, pip, uv, Poetry, Go, Gradle, Maven, Docker, Podman, Hugging Face, Ollama and the Trash. `~/.cache` is available, but it is off by default.
   - Your own folders and folder-name patterns.
 - Notes: You can attach notes to a disk or a target. A note can record a decision, a cleanup procedure, a warning or the result of a cleanup. The app and the CLI show the notes next to the data. In the window, open a row and use **Add note** or **Edit**. A dialog opens, where you can change the note, pin it or delete it.
 - Unreadable folders: If the scanner cannot read a folder, the app shows the folder and the reason. It does not count the folder as 0 bytes.
 - Background mode: When you close the window, the scanner continues to run. The menu bar item (macOS) or the tray icon (Linux) shows the status and opens the window again. The alert history is in the **Alerts** tab.
-- Notifications: disks send a desktop notification at their warning and critical percentages (80 % and 90 % by default). Targets notify too, unless you turn off "Notify about watch targets, not only disks" in Settings, or run `disk-monitor-cli config set --target-notifications false`. Then only disks notify and set the tray icon. Targets are still measured, colored and listed in the Alerts tab.
+- Notifications: disks send a desktop notification at the warning and critical percentages that you set. Targets notify too, unless you turn off "Notify about watch targets, not only disks" in Settings, or run `disk-monitor-cli config set --target-notifications false`. Then only disks notify and set the tray icon. Targets are still measured, colored and listed in the Alerts tab.
 
 <img src="docs/screenshots/alerts.png" alt="Alert history" width="600">
 
@@ -68,7 +68,7 @@ You can change the settings in three ways:
 
 All three ways have the same effect. A change to project roots, scan depth, target paths, or a target that you turn on starts a new scan. A change to a threshold or a watch applies to the last measurements at once, with no new scan. A change to notes or app settings needs no scan.
 
-`disk-monitor-cli config status` shows the paths that are in use.
+`disk-monitor-cli config status` shows the paths that are in use, and the disks and targets that need a limit.
 
 ## License
 

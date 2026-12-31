@@ -43,8 +43,9 @@ pub struct WatchTarget {
     pub category: String,
     pub description: String,
     pub enabled: bool,
-    /// Alert when total size exceeds this many gigabytes (GiB).
-    pub threshold_gb: f64,
+    /// Alert when total size exceeds this many gigabytes (GiB). `None`: the user set no
+    /// limit, so the target is measured and shown but never alerts.
+    pub threshold_gb: Option<f64>,
     pub builtin: bool,
     #[serde(flatten)]
     pub kind: WatchKind,
@@ -52,10 +53,10 @@ pub struct WatchTarget {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Disk usage warning threshold (%).
-    pub disk_warn_percent: u8,
-    /// Disk usage critical threshold (%).
-    pub disk_critical_percent: u8,
+    /// Disk usage warning threshold (%). `None` until the user sets one.
+    pub disk_warn_percent: Option<u8>,
+    /// Disk usage critical threshold (%). `None` until the user sets one.
+    pub disk_critical_percent: Option<u8>,
     /// Background scan interval in minutes.
     pub scan_interval_minutes: u64,
     /// Minimum minutes between repeated desktop notifications for the same alert.
@@ -218,6 +219,26 @@ impl AppConfig {
             })
     }
 
+    /// The limits that apply to a disk: its override, else the global, else none.
+    pub fn disk_limits(&self, mount_point: &str) -> (Option<u8>, Option<u8>) {
+        let s = self.disk_settings(mount_point);
+        (
+            s.warn_percent.or(self.disk_warn_percent),
+            s.critical_percent.or(self.disk_critical_percent),
+        )
+    }
+
+    /// Replace the targets with the presets. A limit the user set on a preset stays.
+    pub fn restore_preset_targets(&mut self) {
+        let mut presets = default_watch_targets();
+        for p in &mut presets {
+            if let Some(old) = self.targets.iter().find(|t| t.id == p.id) {
+                p.threshold_gb = old.threshold_gb;
+            }
+        }
+        self.targets = presets;
+    }
+
     /// Mutable override entry for a disk, created if missing.
     pub fn disk_settings_mut(&mut self, mount_point: &str) -> &mut DiskSettings {
         let key = normalize_mount(mount_point);
@@ -308,8 +329,8 @@ impl Default for AppConfig {
     /// and no watch targets are assumed until configured by the user or agent.
     fn default() -> Self {
         Self {
-            disk_warn_percent: 80,
-            disk_critical_percent: 90,
+            disk_warn_percent: None,
+            disk_critical_percent: None,
             scan_interval_minutes: 15,
             alert_cooldown_minutes: 60,
             desktop_notifications: true,
@@ -387,7 +408,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Build Artifacts".into(),
             description: "Cargo build directories across project roots".into(),
             enabled: true,
-            threshold_gb: 5.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::ProjectPattern {
                 dir_names: vec!["target".into()],
@@ -399,7 +420,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Build Artifacts".into(),
             description: "JavaScript/TypeScript dependency trees across projects".into(),
             enabled: true,
-            threshold_gb: 3.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::ProjectPattern {
                 dir_names: vec!["node_modules".into()],
@@ -411,7 +432,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Build Artifacts".into(),
             description: ".next, .nuxt, .turbo, .svelte-kit, .parcel-cache".into(),
             enabled: true,
-            threshold_gb: 2.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::ProjectPattern {
                 dir_names: vec![
@@ -429,7 +450,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Build Artifacts".into(),
             description: ".venv, venv, __pycache__, .pytest_cache across projects".into(),
             enabled: true,
-            threshold_gb: 2.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::ProjectPattern {
                 dir_names: vec![
@@ -446,7 +467,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Package Caches".into(),
             description: "Downloaded crate sources and git checkouts (~/.cargo)".into(),
             enabled: true,
-            threshold_gb: 5.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec!["~/.cargo/registry".into(), "~/.cargo/git".into()],
@@ -458,7 +479,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Toolchains".into(),
             description: "Installed Rust toolchains and docs (~/.rustup)".into(),
             enabled: true,
-            threshold_gb: 5.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec!["~/.rustup".into()],
@@ -470,7 +491,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Package Caches".into(),
             description: "Global JS package manager stores and caches".into(),
             enabled: true,
-            threshold_gb: 3.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec![
@@ -488,7 +509,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Package Caches".into(),
             description: "Python wheel and package download caches".into(),
             enabled: true,
-            threshold_gb: 3.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec![
@@ -504,7 +525,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Package Caches".into(),
             description: "Go module downloads and compiler cache".into(),
             enabled: true,
-            threshold_gb: 3.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec!["~/go/pkg/mod".into(), "~/.cache/go-build".into()],
@@ -516,7 +537,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Package Caches".into(),
             description: "JVM dependency and build caches".into(),
             enabled: true,
-            threshold_gb: 3.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec!["~/.gradle/caches".into(), "~/.m2/repository".into()],
@@ -528,7 +549,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "Containers & VMs".into(),
             description: "Container images, layers, and volumes".into(),
             enabled: true,
-            threshold_gb: 15.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec![
@@ -543,7 +564,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "ML & Models".into(),
             description: "HuggingFace and Ollama downloaded model weights".into(),
             enabled: true,
-            threshold_gb: 20.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec![
@@ -558,7 +579,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "System".into(),
             description: "Deleted files waiting in ~/.local/share/Trash".into(),
             enabled: true,
-            threshold_gb: 2.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec!["~/.local/share/Trash".into()],
@@ -570,7 +591,7 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             category: "System".into(),
             description: "Catch-all user cache directory (optional)".into(),
             enabled: false,
-            threshold_gb: 15.0,
+            threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
                 paths: vec!["~/.cache".into()],
@@ -896,6 +917,46 @@ targets = []
     }
 
     #[test]
+    fn old_config_limits_stay_and_unset_limits_roundtrip() {
+        let old = r#"
+disk_warn_percent = 80
+disk_critical_percent = 90
+scan_interval_minutes = 30
+alert_cooldown_minutes = 60
+desktop_notifications = true
+run_in_background = true
+project_scan_max_depth = 4
+project_roots = []
+
+[[targets]]
+id = "containers"
+name = "Docker"
+category = "c"
+description = ""
+enabled = true
+threshold_gb = 15.0
+builtin = true
+kind = "paths"
+paths = ["/var/lib/docker"]
+"#;
+        let mut cfg: AppConfig = toml::from_str(old).expect("old config parses");
+        let again: AppConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        for c in [&cfg, &again] {
+            assert_eq!((c.disk_warn_percent, c.disk_critical_percent), (Some(80), Some(90)));
+            assert_eq!(c.targets[0].threshold_gb, Some(15.0));
+        }
+        cfg.restore_preset_targets();
+        let docker = cfg.targets.iter().find(|t| t.id == "containers").unwrap();
+        assert_eq!(docker.threshold_gb, Some(15.0));
+
+        let unset = toml::to_string_pretty(&AppConfig::with_presets(false)).unwrap();
+        assert!(!unset.contains("threshold_gb") && !unset.contains("disk_warn"), "{unset}");
+        let back: AppConfig = toml::from_str(&unset).unwrap();
+        assert_eq!(back.disk_warn_percent, None);
+        assert!(back.targets.iter().all(|t| t.threshold_gb.is_none()));
+    }
+
+    #[test]
     fn note_edit_remove_and_prune() {
         let mut cfg = AppConfig::default();
         let id = cfg.add_note(
@@ -927,7 +988,7 @@ targets = []
         let mut ids = std::collections::HashSet::new();
         for t in &targets {
             assert!(ids.insert(t.id.clone()), "duplicate target id {}", t.id);
-            assert!(t.threshold_gb > 0.0);
+            assert_eq!(t.threshold_gb, None, "presets carry no limit: {}", t.id);
         }
     }
 
@@ -965,10 +1026,10 @@ targets = []
             ChangeEffect { reschedule: true, ..none }
         );
         // Thresholds, watches, disabled or removed targets: reclassify.
-        assert_eq!(effect(&|c| c.disk_warn_percent -= 5), reclassify);
+        assert_eq!(effect(&|c| c.disk_warn_percent = Some(75)), reclassify);
         assert_eq!(effect(&|c| c.target_notifications = false), reclassify);
         assert_eq!(effect(&|c| c.disk_settings_mut("/").enabled = false), reclassify);
-        assert_eq!(effect(&|c| c.targets[0].threshold_gb += 1.0), reclassify);
+        assert_eq!(effect(&|c| c.targets[0].threshold_gb = Some(1.0)), reclassify);
         assert_eq!(effect(&|c| c.targets[0].enabled = false), reclassify);
         assert_eq!(effect(&|c| { c.targets.remove(0); }), reclassify);
         // Paths, depth, roots, newly enabled targets: scan.

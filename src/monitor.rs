@@ -273,15 +273,15 @@ mod tests {
         cli.save_to(&path).unwrap();
 
         // The user changes a setting in the window: the note survives.
-        assert!(apply_config_job(&shared, &path, |c| c.disk_warn_percent = 70));
+        assert!(apply_config_job(&shared, &path, |c| c.disk_warn_percent = Some(70)));
         let on_disk = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
-        assert_eq!(on_disk.disk_warn_percent, 70);
+        assert_eq!(on_disk.disk_warn_percent, Some(70));
         assert!(on_disk.notes.iter().any(|n| n.title == "from the CLI"));
-        assert_eq!(shared.lock().unwrap().config.disk_warn_percent, 70);
+        assert_eq!(shared.lock().unwrap().config.disk_warn_percent, Some(70));
 
         // A broken file is not written over, and the window says why.
         fs::write(&path, "not = = toml").unwrap();
-        assert!(!apply_config_job(&shared, &path, |c| c.disk_warn_percent = 60));
+        assert!(!apply_config_job(&shared, &path, |c| c.disk_warn_percent = Some(60)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "not = = toml");
         let state = shared.lock().unwrap();
         assert!(state.status_message.as_deref().unwrap_or("").contains("Change not saved"));
@@ -350,7 +350,7 @@ mod tests {
         let worker_shared = shared.clone();
         let worker_path = path.clone();
         let worker = std::thread::spawn(move || {
-            apply_config_job(&worker_shared, &worker_path, |c| c.disk_warn_percent = 71)
+            apply_config_job(&worker_shared, &worker_path, |c| c.disk_warn_percent = Some(71))
         });
 
         // The change is blocked on the file lock for 300 ms. The mutex must stay free.
@@ -363,11 +363,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(longest_wait < Duration::from_millis(50), "mutex held {longest_wait:?}");
-        assert_eq!(shared.lock().unwrap().config.disk_warn_percent, 80, "not saved yet");
+        assert_eq!(shared.lock().unwrap().config.disk_warn_percent, None, "not saved yet");
 
         drop(file_lock);
         assert!(worker.join().unwrap());
-        assert_eq!(shared.lock().unwrap().config.disk_warn_percent, 71);
+        assert_eq!(shared.lock().unwrap().config.disk_warn_percent, Some(71));
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -409,9 +409,9 @@ mod tests {
         assert_eq!(requests(), vec![]);
 
         // Thresholds: reclassify the last measurements.
-        assert!(apply_config_job(&shared, &path, |c| c.targets[0].threshold_gb += 1.0));
+        assert!(apply_config_job(&shared, &path, |c| c.targets[0].threshold_gb = c.targets[0].threshold_gb.map_or(Some(1.0), |g| Some(g + 1.0))));
         assert_eq!(requests(), vec![ScanRequest::Reclassify]);
-        external(&|c| c.targets[0].threshold_gb += 1.0);
+        external(&|c| c.targets[0].threshold_gb = c.targets[0].threshold_gb.map_or(Some(1.0), |g| Some(g + 1.0)));
         assert_eq!(requests(), vec![ScanRequest::Reclassify]);
 
         // Interval: new schedule.

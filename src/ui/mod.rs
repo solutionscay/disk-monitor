@@ -3,10 +3,10 @@ pub mod harbor;
 pub use crate::monitor::SharedMonitor;
 use disk_monitor::config::{
     AppConfig, Note, NoteKind, NoteSubject, WatchKind, WatchTarget,
-    config_path, default_watch_targets,
+    config_path,
 };
 use disk_monitor::scanner::{
-    DiskReport, ScanIssue, ScanSnapshot, Severity, TargetReport, display_path, format_bytes,
+    BYTES_PER_GIB, DiskReport, ScanIssue, ScanSnapshot, Severity, TargetReport, display_path, format_bytes,
 };
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, TitleBar,
@@ -113,7 +113,7 @@ pub struct DiskMonitorView {
     target_name_input: Entity<InputState>,
     target_value_input: Entity<InputState>,
     new_target_mode: NewTargetMode,
-    new_target_threshold_gb: f64,
+    new_target_threshold_gb: Option<f64>,
     form_feedback: Option<String>,
     /// Notes per subject, for the row badges. Built once per config version.
     note_counts: Option<(Arc<AppConfig>, HashMap<NoteSubject, usize>)>,
@@ -160,7 +160,7 @@ impl DiskMonitorView {
             target_name_input,
             target_value_input,
             new_target_mode: NewTargetMode::Path,
-            new_target_threshold_gb: 2.0,
+            new_target_threshold_gb: None,
             form_feedback: None,
             note_counts: None,
         };
@@ -192,6 +192,29 @@ impl DiskMonitorView {
             });
         }
         view
+    }
+
+    /// Where the first "+" on an unset disk limit starts: the next step of 5 above the
+    /// fullest watched disk.
+    fn first_disk_limit(&self) -> u8 {
+        let fullest = self.shared.lock().ok().and_then(|g| {
+            g.snapshot.as_ref().map(|s| {
+                s.disks
+                    .iter()
+                    .filter(|d| d.watched)
+                    .fold(0.0, |max, d| d.used_percent.max(max))
+            })
+        });
+        (((fullest.unwrap_or(0.0) / 5.0) as u8 + 1) * 5).clamp(50, 95)
+    }
+
+    /// Where the first "+" on an unset target limit starts: the next whole GB above its size.
+    fn first_target_limit(&self, id: &str) -> f64 {
+        let bytes = self.shared.lock().ok().and_then(|g| {
+            let snap = g.snapshot.as_ref()?;
+            snap.targets.iter().find(|t| t.id == id).map(|t| t.total_bytes)
+        });
+        (bytes.unwrap_or(0) as f64 / BYTES_PER_GIB).floor() + 1.0
     }
 
     fn mutate_config<F>(&mut self, cx: &mut Context<Self>, f: F)
@@ -674,20 +697,16 @@ impl DiskMonitorView {
                                     });
                                 })),
                             )
-                            .child(meta(format!(
-                                "Warning {}% · Critical {}%{}",
-                                settings.warn_percent.unwrap_or(config.disk_warn_percent),
-                                settings
-                                    .critical_percent
-                                    .unwrap_or(config.disk_critical_percent),
-                                if settings.warn_percent.is_some()
-                                    || settings.critical_percent.is_some()
-                                {
-                                    " (this disk)"
-                                } else {
-                                    ""
-                                }
-                            ))),
+                            .child(meta({
+                                let (warn, critical) = config.disk_limits(&disk.mount_point);
+                                let own = settings.warn_percent.is_some()
+                                    || settings.critical_percent.is_some();
+                                format!(
+                                    "{}{}",
+                                    disk_limit_text(warn, critical),
+                                    if own { " (this disk)" } else { "" }
+                                )
+                            })),
                     )
                     .child(self.render_notes_panel(&subject, config, cx)),
             );
@@ -936,9 +955,9 @@ impl DiskMonitorView {
         v_flex()
             .child(band_with(
                 "Mounted disks",
-                meta(format!(
-                    "Warning {}% · Critical {}%",
-                    config.disk_warn_percent, config.disk_critical_percent
+                meta(disk_limit_text(
+                    config.disk_warn_percent,
+                    config.disk_critical_percent,
                 )),
             ))
             .children(
@@ -993,11 +1012,9 @@ impl DiskMonitorView {
             .children(snap.targets.iter().map(|target| -> AnyElement {
                 let expanded = self.expanded_targets.contains(&target.id);
                 let target_id = target.id.clone();
-                let pct = if target.threshold_bytes > 0 {
-                    (target.total_bytes as f32 / target.threshold_bytes as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let pct = target.threshold_bytes.filter(|&l| l > 0).map(|limit| {
+                    (target.total_bytes as f32 / limit as f32).clamp(0.0, 1.0)
+                });
                 let subject = NoteSubject::target(&target.id);
                 let note_count = self.note_count(&subject);
                 let name_color = if target.enabled { TEXT } else { TEXT_DIM };
@@ -1084,7 +1101,10 @@ impl DiskMonitorView {
                                     .into_any_element()
                             }),
                     )
-                    .when(target.enabled, |d| d.child(div().pl(px(INDENT_CHEVRON)).child(bar(pct, target.severity))))
+                    // No limit, no bar: there is nothing to fill towards.
+                    .when_some(pct.filter(|_| target.enabled), |d, pct| {
+                        d.child(div().pl(px(INDENT_CHEVRON)).child(bar(pct, target.severity)))
+                    })
                     .when(expanded, |d| {
                         d.child(
                             v_flex()
@@ -1246,42 +1266,67 @@ impl DiskMonitorView {
 
         v_flex()
             .child(band("Thresholds"))
-            .child(stepper_row(
-                "Disk warning",
-                format!("{}%", config.disk_warn_percent),
-                "warn-dec",
-                "warn-inc",
-                cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, move |c| {
-                        c.disk_warn_percent = c.disk_warn_percent.saturating_sub(5).max(50);
-                    });
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, move |c| {
-                        c.disk_warn_percent =
-                            (c.disk_warn_percent + 5).min(c.disk_critical_percent.saturating_sub(5));
-                    });
-                }),
-            ))
-            .child(stepper_row(
-                "Disk critical",
-                format!("{}%", config.disk_critical_percent),
-                "crit-dec",
-                "crit-inc",
-                cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, move |c| {
-                        c.disk_critical_percent = c
-                            .disk_critical_percent
-                            .saturating_sub(5)
-                            .max(c.disk_warn_percent + 5);
-                    });
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, move |c| {
-                        c.disk_critical_percent = (c.disk_critical_percent + 5).min(98);
-                    });
-                }),
-            ))
+            .child(
+                row()
+                    .child(label_cell("Disk warning"))
+                    .child(stepper(
+                        percent_value(config.disk_warn_percent),
+                        "warn-dec".into(),
+                        "warn-inc".into(),
+                        cx.listener(|this, _, _, cx| {
+                            this.mutate_config(cx, move |c| {
+                                c.disk_warn_percent =
+                                    c.disk_warn_percent.map(|w| w.saturating_sub(5).max(50));
+                            });
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            let start = this.first_disk_limit();
+                            this.mutate_config(cx, move |c| {
+                                let cap = c.disk_critical_percent.map_or(95, |v| v.saturating_sub(5));
+                                c.disk_warn_percent =
+                                    Some(c.disk_warn_percent.map_or(start, |w| w + 5).min(cap));
+                            });
+                        }),
+                    ))
+                    .when(config.disk_warn_percent.is_some(), |d| {
+                        d.child(clear_button("warn-clear").on_click(cx.listener(|this, _, _, cx| {
+                            this.mutate_config(cx, move |c| c.disk_warn_percent = None);
+                        })))
+                    }),
+            )
+            .child(
+                row()
+                    .child(label_cell("Disk critical"))
+                    .child(stepper(
+                        percent_value(config.disk_critical_percent),
+                        "crit-dec".into(),
+                        "crit-inc".into(),
+                        cx.listener(|this, _, _, cx| {
+                            this.mutate_config(cx, move |c| {
+                                let floor = c.disk_warn_percent.map_or(50, |w| w + 5);
+                                c.disk_critical_percent = c
+                                    .disk_critical_percent
+                                    .map(|v| v.saturating_sub(5).max(floor));
+                            });
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            let start = this.first_disk_limit();
+                            this.mutate_config(cx, move |c| {
+                                let floor = c.disk_warn_percent.map_or(50, |w| w + 5);
+                                c.disk_critical_percent = Some(
+                                    c.disk_critical_percent
+                                        .map_or(start.max(floor), |v| v + 5)
+                                        .min(98),
+                                );
+                            });
+                        }),
+                    ))
+                    .when(config.disk_critical_percent.is_some(), |d| {
+                        d.child(clear_button("crit-clear").on_click(cx.listener(|this, _, _, cx| {
+                            this.mutate_config(cx, move |c| c.disk_critical_percent = None);
+                        })))
+                    }),
+            )
             .child(stepper_row(
                 "Scan interval",
                 format!("{} min", config.scan_interval_minutes),
@@ -1417,7 +1462,7 @@ impl DiskMonitorView {
                     .label("Reset preloaded")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.mutate_config(cx, move |c| {
-                            c.targets = default_watch_targets();
+                            c.restore_preset_targets();
                         });
                     }))
                     .into_any_element(),
@@ -1460,25 +1505,44 @@ impl DiskMonitorView {
                                     .child(target.category.clone()),
                             ),
                     )
-                    .child(stepper(
-                        format!("{:.1} GB", target.threshold_gb),
-                        SharedString::from(format!("th-dec-{idx}")),
-                        SharedString::from(format!("th-inc-{idx}")),
-                        cx.listener(move |this, _, _, cx| {
-                            this.mutate_config(cx, move |c| {
-                                if let Some(t) = c.targets.get_mut(idx) {
-                                    t.threshold_gb = (t.threshold_gb - 1.0).max(0.5);
-                                }
-                            });
-                        }),
-                        cx.listener(move |this, _, _, cx| {
-                            this.mutate_config(cx, move |c| {
-                                if let Some(t) = c.targets.get_mut(idx) {
-                                    t.threshold_gb = (t.threshold_gb + 1.0).min(500.0);
-                                }
-                            });
-                        }),
-                    ))
+                    .child({
+                        // The first "+" starts just above what is measured now, so it
+                        // does not alert at once.
+                        let start = self.first_target_limit(&target.id);
+                        stepper(
+                            gb_value(target.threshold_gb),
+                            SharedString::from(format!("th-dec-{idx}")),
+                            SharedString::from(format!("th-inc-{idx}")),
+                            cx.listener(move |this, _, _, cx| {
+                                this.mutate_config(cx, move |c| {
+                                    if let Some(t) = c.targets.get_mut(idx) {
+                                        t.threshold_gb =
+                                            t.threshold_gb.map(|gb| (gb - 1.0).max(0.5));
+                                    }
+                                });
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                this.mutate_config(cx, move |c| {
+                                    if let Some(t) = c.targets.get_mut(idx) {
+                                        t.threshold_gb = Some(
+                                            t.threshold_gb.map_or(start, |gb| (gb + 1.0).min(500.0)),
+                                        );
+                                    }
+                                });
+                            }),
+                        )
+                    })
+                    .child(div().w(px(24.0)).flex_none().when(target.threshold_gb.is_some(), |d| {
+                        d.child(clear_button(SharedString::from(format!("th-clear-{idx}"))).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.mutate_config(cx, move |c| {
+                                    if let Some(t) = c.targets.get_mut(idx) {
+                                        t.threshold_gb = None;
+                                    }
+                                });
+                            }),
+                        ))
+                    }))
                     .child(div().w(px(24.0)).flex_none().when(!target.builtin, |d| {
                         d.child(
                             Button::new(SharedString::from(format!("rm-target-{idx}")))
@@ -1535,17 +1599,21 @@ impl DiskMonitorView {
                                     .gap(px(GAP_MD))
                                     .child(label_cell("Limit"))
                                     .child(stepper(
-                                        format!("{:.1} GB", self.new_target_threshold_gb),
+                                        gb_value(self.new_target_threshold_gb),
                                         "new-th-dec".into(),
                                         "new-th-inc".into(),
                                         cx.listener(|this, _, _, cx| {
-                                            this.new_target_threshold_gb =
-                                                (this.new_target_threshold_gb - 1.0).max(0.5);
+                                            this.new_target_threshold_gb = this
+                                                .new_target_threshold_gb
+                                                .filter(|&gb| gb > 1.0)
+                                                .map(|gb| gb - 1.0);
                                             cx.notify();
                                         }),
                                         cx.listener(|this, _, _, cx| {
-                                            this.new_target_threshold_gb =
-                                                (this.new_target_threshold_gb + 1.0).min(500.0);
+                                            this.new_target_threshold_gb = Some(
+                                                this.new_target_threshold_gb
+                                                    .map_or(1.0, |gb| (gb + 1.0).min(500.0)),
+                                            );
                                             cx.notify();
                                         }),
                                     )),
@@ -1856,14 +1924,40 @@ fn bar(fraction: f32, sev: Severity) -> Div {
 }
 
 /// "4.2 GB / 10 GB": the size, then its limit in a quieter tone.
-fn size_of(bytes: u64, limit_gb: f64) -> Div {
+fn size_of(bytes: u64, limit_gb: Option<f64>) -> Div {
     h_flex()
         .flex_none()
         .gap(px(GAP_XS))
         .font_family(MONO)
         .text_size(px(TEXT_SM))
         .child(div().text_color(c(TEXT)).child(format_bytes(bytes)))
-        .child(div().text_color(c(TEXT_DIM)).child(format!("/ {limit_gb:.0} GB")))
+        .child(div().text_color(c(TEXT_DIM)).child(
+            limit_gb.map_or_else(|| "· No limit set".into(), |gb| format!("/ {gb:.0} GB")),
+        ))
+}
+
+fn gb_value(gb: Option<f64>) -> String {
+    gb.map_or_else(|| "No limit set".into(), |gb| format!("{gb:.1} GB"))
+}
+
+fn percent_value(pct: Option<u8>) -> String {
+    pct.map_or_else(|| "No limit set".into(), |v| format!("{v}%"))
+}
+
+fn disk_limit_text(warn: Option<u8>, critical: Option<u8>) -> String {
+    let pct = |v: Option<u8>| v.map_or_else(|| "not set".into(), |v| format!("{v}%"));
+    match (warn, critical) {
+        (None, None) => "No limit set".into(),
+        _ => format!("Warning {} · Critical {}", pct(warn), pct(critical)),
+    }
+}
+
+fn clear_button(id: impl Into<SharedString>) -> Button {
+    Button::new(id.into())
+        .small()
+        .ghost()
+        .icon(IconName::Close)
+        .tooltip("Clear limit")
 }
 
 fn empty(title: &'static str, detail: &'static str) -> AnyElement {
@@ -1948,6 +2042,12 @@ fn render_disk_summary(disk: &DiskReport, note_count: usize, reason: Option<Stri
                 .when(!disk.watched, |d| {
                     d.child(div().text_size(px(TEXT_SM)).text_color(c(TEXT_DIM)).child("Not watched"))
                 })
+                .when(
+                    disk.watched && disk.warn_percent.is_none() && disk.critical_percent.is_none(),
+                    |d| {
+                        d.child(div().text_size(px(TEXT_SM)).text_color(c(TEXT_DIM)).child("No limit set"))
+                    },
+                )
                 .when(note_count > 0, |d| d.child(note_badge(note_count)))
                 .child(
                     div()

@@ -20,16 +20,25 @@ If the app did no scan, `latest` does a new scan.
 ## Configuration
 
 ```bash
-disk-monitor-cli config status                     # paths and current settings
+disk-monitor-cli config status                     # paths, settings, what needs a limit
 disk-monitor-cli config init --presets --detect-roots
-disk-monitor-cli config set --disk-warn 80 --disk-critical 90
+disk-monitor-cli config set --disk-warn <pct> --disk-critical <pct>
 disk-monitor-cli config set --target-notifications false   # only disks notify
 disk-monitor-cli config root add ~/code
 disk-monitor-cli config target disable xdg-cache
-disk-monitor-cli config target threshold rust-target 30
+disk-monitor-cli config target threshold rust-target <gb>
+disk-monitor-cli config target threshold rust-target none   # remove the limit
 ```
 
 `config init` with no options makes an empty configuration. `--presets` adds the built-in targets. `--detect-roots` finds project folders.
+
+## Limits
+
+Disk Monitor has no built-in limits. `config init` writes none, with or without `--presets`. Set each limit in **Settings** or with the CLI. A target or disk without a limit is measured and shown, and it never alerts or notifies.
+
+In `config.toml`, a limit that is not set has no key: `threshold_gb` in a target, `disk_warn_percent` and `disk_critical_percent` at the top level. The values in an existing file stay as they are.
+
+In JSON, an unset limit is `null`, and each disk and target in `scan`, `latest` and `targets` output has a `no_limit` flag. For a disk, `no_limit` is true when both percentages are unset. `config status --json` lists the missing limits in `needs_limit`.
 
 ## Per-disk settings
 

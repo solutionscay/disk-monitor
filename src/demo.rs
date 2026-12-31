@@ -24,8 +24,18 @@ pub fn config() -> AppConfig {
     cfg.project_roots = vec!["~/Code".into()];
     cfg.desktop_notifications = false;
     cfg.run_in_background = false;
-    if let Some(t) = cfg.targets.iter_mut().find(|t| t.id == "rust-target") {
-        t.threshold_gb = 10.0;
+    // Made-up limits, so the screenshots show alerts. Real configs start with none.
+    cfg.disk_warn_percent = Some(80);
+    cfg.disk_critical_percent = Some(90);
+    for t in &mut cfg.targets {
+        t.threshold_gb = Some(match t.id.as_str() {
+            "rust-target" => 10.0,
+            "ai-models" => 20.0,
+            "containers" | "xdg-cache" => 15.0,
+            "cargo-cache" | "rustup-toolchains" => 5.0,
+            "web-framework-builds" | "python-venvs" | "system-trash" => 2.0,
+            _ => 3.0,
+        });
     }
     if let Some(t) = cfg.targets.iter_mut().find(|t| t.id == "xdg-cache") {
         t.enabled = false;
@@ -279,10 +289,10 @@ mod tests {
     fn demo_and_reclassify_agree() {
         let mut cfg = config();
         let mut snap = snapshot(&cfg);
-        cfg.disk_warn_percent = 40;
-        cfg.disk_critical_percent = 88;
+        cfg.disk_warn_percent = Some(40);
+        cfg.disk_critical_percent = Some(88);
         for t in &mut cfg.targets {
-            t.threshold_gb = (t.threshold_gb / 3.0).max(0.1);
+            t.threshold_gb = t.threshold_gb.map(|gb| (gb / 3.0).max(0.1));
         }
         assert!(scanner::reclassify(&mut snap, &cfg));
         let fresh = snapshot(&cfg);

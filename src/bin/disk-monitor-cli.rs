@@ -81,6 +81,8 @@ struct CliDisk<'a> {
     watched: bool,
     warn_percent: Option<u8>,
     critical_percent: Option<u8>,
+    /// True when neither percentage is set: the disk never alerts.
+    no_limit: bool,
     notes: Vec<&'a Note>,
 }
 
@@ -93,8 +95,10 @@ struct CliTarget<'a> {
     enabled: bool,
     total_bytes: u64,
     total_human: String,
-    threshold_gb: f64,
-    threshold_bytes: u64,
+    threshold_gb: Option<f64>,
+    threshold_bytes: Option<u64>,
+    /// True when the user set no limit: the target never alerts.
+    no_limit: bool,
     severity: Severity,
     match_count: usize,
     hits: Vec<CliHit>,
@@ -167,7 +171,7 @@ fn main() {
                     "disk_warn_percent": config.disk_warn_percent,
                     "disk_critical_percent": config.disk_critical_percent,
                     "project_roots": config.project_roots,
-                    "targets": config.targets,
+                    "targets": targets_json(&config.targets),
                     "disks": config.disks,
                     "notes": config.notes,
                 });
@@ -184,8 +188,8 @@ fn main() {
                 );
                 println!("Project roots: {}", config.project_roots.join(", "));
                 println!(
-                    "Disk thresholds: warn {}% / critical {}%\n",
-                    config.disk_warn_percent, config.disk_critical_percent
+                    "Disk thresholds: {}\n",
+                    disk_limit_text(config.disk_warn_percent, config.disk_critical_percent)
                 );
                 if config.targets.is_empty() {
                     println!("(no watch targets configured; run `disk-monitor-cli config status`)");
@@ -193,8 +197,8 @@ fn main() {
                 for t in &config.targets {
                     let status = if t.enabled { "ON " } else { "OFF" };
                     println!(
-                        "[{status}] {:<24} {:<16} > {:>4.1} GB  {}",
-                        t.name, t.category, t.threshold_gb, t.description
+                        "[{status}] {:<24} {:<16} {:<12}  {}",
+                        t.name, t.category, limit_text(t.threshold_gb), t.description
                     );
                 }
             }
@@ -224,13 +228,15 @@ fn handle_config_cmd(args: &[String], json: bool) {
             let configured = existing.is_some();
             let suggested_roots = detect_default_project_roots();
             let presets = default_watch_targets();
+            let needs = needs_limit(&existing.clone().unwrap_or_default());
             if json {
                 let payload = serde_json::json!({
                     "configured": configured,
                     "config_path": config_path().display().to_string(),
-                    "config": existing,
+                    "config": existing.as_ref().map(config_json),
+                    "needs_limit": needs,
                     "suggested_project_roots": suggested_roots,
-                    "preset_targets": presets,
+                    "preset_targets": targets_json(&presets),
                 });
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
@@ -245,9 +251,8 @@ fn handle_config_cmd(args: &[String], json: bool) {
                 );
                 if let Some(cfg) = &existing {
                     println!(
-                        "Thresholds: warn {}% / critical {}% | scan every {}m | cooldown {}m",
-                        cfg.disk_warn_percent,
-                        cfg.disk_critical_percent,
+                        "Disk thresholds: {} | scan every {}m | cooldown {}m",
+                        disk_limit_text(cfg.disk_warn_percent, cfg.disk_critical_percent),
                         cfg.scan_interval_minutes,
                         cfg.alert_cooldown_minutes
                     );
@@ -268,6 +273,7 @@ fn handle_config_cmd(args: &[String], json: bool) {
                     );
                     println!("Available preset targets: {}", presets.len());
                 }
+                print_needs_limit(&needs);
             }
         }
         "show" => {
@@ -276,7 +282,7 @@ fn handle_config_cmd(args: &[String], json: bool) {
                 let payload = serde_json::json!({
                     "configured": existing.is_some(),
                     "config_path": config_path().display().to_string(),
-                    "config": existing,
+                    "config": existing.as_ref().map(config_json),
                 });
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else if let Some(cfg) = existing {
@@ -338,21 +344,20 @@ fn handle_config_cmd(args: &[String], json: bool) {
             let (cfg, ()) = update_or_die(|cfg| {
                 let mut changed = false;
 
-                if let Some(v) = parse_u8_flag(args, "--disk-warn") {
-                    if !(1..=99).contains(&v) {
-                        die("--disk-warn must be between 1 and 99");
+                for (flag, limit) in [
+                    ("--disk-warn", &mut cfg.disk_warn_percent),
+                    ("--disk-critical", &mut cfg.disk_critical_percent),
+                ] {
+                    match parse_string_flag(args, flag).as_deref() {
+                        None => continue,
+                        Some("none") => *limit = None,
+                        Some(_) => *limit = parse_u8_pct(args, flag),
                     }
-                    cfg.disk_warn_percent = v;
                     changed = true;
                 }
-                if let Some(v) = parse_u8_flag(args, "--disk-critical") {
-                    if !(1..=99).contains(&v) {
-                        die("--disk-critical must be between 1 and 99");
-                    }
-                    cfg.disk_critical_percent = v;
-                    changed = true;
-                }
-                if cfg.disk_warn_percent >= cfg.disk_critical_percent {
+                if let (Some(w), Some(c)) = (cfg.disk_warn_percent, cfg.disk_critical_percent)
+                    && w >= c
+                {
                     die("--disk-warn must be less than --disk-critical");
                 }
                 if let Some(v) = parse_u64_flag(args, "--scan-interval") {
@@ -468,7 +473,7 @@ fn handle_target_cmd(args: &[String], json: bool) {
             if json {
                 let payload = serde_json::json!({
                     "presets": show_presets,
-                    "targets": targets,
+                    "targets": targets_json(&targets),
                 });
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else if targets.is_empty() {
@@ -477,8 +482,8 @@ fn handle_target_cmd(args: &[String], json: bool) {
                 for t in &targets {
                     let status = if t.enabled { "ON " } else { "OFF" };
                     println!(
-                        "[{status}] {:<22} {:<24} > {:>4.1} GB  {}",
-                        t.id, t.name, t.threshold_gb, t.description
+                        "[{status}] {:<22} {:<24} {:<12}  {}",
+                        t.id, t.name, limit_text(t.threshold_gb), t.description
                     );
                 }
             }
@@ -500,7 +505,10 @@ fn handle_target_cmd(args: &[String], json: bool) {
                         .find(|t| t.id == id)
                         .unwrap_or_else(|| die(&format!("Unknown preset target id: {id}")));
                     if let Some(existing) = cfg.targets.iter_mut().find(|t| t.id == preset.id) {
-                        *existing = preset;
+                        *existing = WatchTarget {
+                            threshold_gb: existing.threshold_gb,
+                            ..preset
+                        };
                     } else {
                         cfg.targets.push(preset);
                     }
@@ -513,11 +521,9 @@ fn handle_target_cmd(args: &[String], json: bool) {
                 .unwrap_or_else(|| die("--id is required for `config target add`"));
             let name = parse_string_flag(args, "--name")
                 .unwrap_or_else(|| die("--name is required for `config target add`"));
-            let threshold_gb = parse_f64_flag(args, "--threshold-gb")
-                .unwrap_or_else(|| die("--threshold-gb is required for `config target add`"));
-            if threshold_gb <= 0.0 {
-                die("--threshold-gb must be > 0");
-            }
+            let threshold_gb = parse_string_flag(args, "--threshold-gb").map(|raw| {
+                parse_gb(&raw).unwrap_or_else(|| die("--threshold-gb must be > 0"))
+            });
             let paths = parse_multi_string_flag(args, "--path");
             let patterns = parse_multi_string_flag(args, "--pattern");
             if paths.is_empty() && patterns.is_empty() {
@@ -560,7 +566,9 @@ fn handle_target_cmd(args: &[String], json: bool) {
 
             let (cfg, ()) = update_or_die(|cfg| {
                 if let Some(existing) = cfg.targets.iter_mut().find(|t| t.id == id) {
-                    *existing = target;
+                    // Redefining a target keeps its limit unless a new one is given.
+                    let threshold_gb = target.threshold_gb.or(existing.threshold_gb);
+                    *existing = WatchTarget { threshold_gb, ..target };
                 } else {
                     cfg.targets.push(target);
                 }
@@ -583,15 +591,15 @@ fn handle_target_cmd(args: &[String], json: bool) {
         }
         "threshold" => {
             let id = positional_arg(args, 1)
-                .unwrap_or_else(|| die("Usage: disk-monitor-cli config target threshold <id> <gb>"));
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli config target threshold <id> <gb|none>"));
             let gb_str = positional_arg(args, 2)
-                .unwrap_or_else(|| die("Usage: disk-monitor-cli config target threshold <id> <gb>"));
-            let gb: f64 = gb_str
-                .parse()
-                .unwrap_or_else(|_| die(&format!("Invalid threshold GB: {gb_str}")));
-            if gb <= 0.0 {
-                die("Threshold GB must be > 0");
-            }
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli config target threshold <id> <gb|none>"));
+            let gb = match gb_str.as_str() {
+                "none" => None,
+                raw => Some(parse_gb(raw).unwrap_or_else(|| {
+                    die(&format!("Threshold must be a number of GB above 0, or `none`: {raw}"))
+                })),
+            };
             let (cfg, ()) = update_or_die(|cfg| {
                 let target = cfg
                     .targets
@@ -620,13 +628,103 @@ fn handle_target_cmd(args: &[String], json: bool) {
     }
 }
 
+fn parse_gb(raw: &str) -> Option<f64> {
+    raw.parse().ok().filter(|gb: &f64| *gb > 0.0 && gb.is_finite())
+}
+
+fn limit_text(gb: Option<f64>) -> String {
+    gb.map_or_else(|| "No limit set".into(), |gb| format!("> {gb:.1} GB"))
+}
+
+fn disk_limit_text(warn: Option<u8>, critical: Option<u8>) -> String {
+    let pct = |v: Option<u8>| v.map_or_else(|| "not set".into(), |v| format!("{v}%"));
+    match (warn, critical) {
+        (None, None) => "No limit set".into(),
+        _ => format!("warn {} / critical {}", pct(warn), pct(critical)),
+    }
+}
+
+/// Targets as JSON, each with a `no_limit` flag next to its (possibly null) threshold.
+fn targets_json(targets: &[WatchTarget]) -> Vec<serde_json::Value> {
+    targets
+        .iter()
+        .map(|t| {
+            let mut v = serde_json::json!(t);
+            v["no_limit"] = t.threshold_gb.is_none().into();
+            v
+        })
+        .collect()
+}
+
+fn config_json(cfg: &AppConfig) -> serde_json::Value {
+    let mut v = serde_json::json!(cfg);
+    v["targets"] = targets_json(&cfg.targets).into();
+    v
+}
+
+/// What the user still has to set before it can alert.
+#[derive(Serialize)]
+struct NeedsLimit {
+    /// The global percentage is unset and at least one watched disk has no override.
+    disk_warn_percent: bool,
+    disk_critical_percent: bool,
+    /// Watched disks that miss a percentage, by mount point.
+    disks: Vec<String>,
+    /// Enabled targets with no limit, by id.
+    targets: Vec<String>,
+}
+
+fn needs_limit(cfg: &AppConfig) -> NeedsLimit {
+    let disks: Vec<_> = disk_monitor::scanner::scan_disks(cfg)
+        .into_iter()
+        .filter(|d| d.watched)
+        .collect();
+    NeedsLimit {
+        disk_warn_percent: disks.iter().any(|d| d.warn_percent.is_none()),
+        disk_critical_percent: disks.iter().any(|d| d.critical_percent.is_none()),
+        disks: disks
+            .iter()
+            .filter(|d| d.warn_percent.is_none() || d.critical_percent.is_none())
+            .map(|d| d.mount_point.clone())
+            .collect(),
+        targets: cfg
+            .targets
+            .iter()
+            .filter(|t| t.enabled && t.threshold_gb.is_none())
+            .map(|t| t.id.clone())
+            .collect(),
+    }
+}
+
+fn print_needs_limit(needs: &NeedsLimit) {
+    if needs.disks.is_empty() && needs.targets.is_empty() {
+        return;
+    }
+    println!("\nNeeds a limit (measured and shown, but never alerts):");
+    if !needs.disks.is_empty() {
+        println!("  disks: {}", needs.disks.join(", "));
+        let mut flags = String::new();
+        if needs.disk_warn_percent {
+            flags.push_str(" --disk-warn <pct>");
+        }
+        if needs.disk_critical_percent {
+            flags.push_str(" --disk-critical <pct>");
+        }
+        println!("    set: disk-monitor-cli config set{flags}");
+    }
+    if !needs.targets.is_empty() {
+        println!("  targets: {}", needs.targets.join(", "));
+        println!("    set: disk-monitor-cli config target threshold <id> <gb>");
+    }
+}
+
 fn emit_config_result(action: &str, cfg: &AppConfig, json: bool) {
     if json {
         let payload = serde_json::json!({
             "action": action,
             "configured": true,
             "config_path": config_path().display().to_string(),
-            "config": cfg,
+            "config": config_json(cfg),
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
@@ -737,16 +835,8 @@ fn parse_usize_flag(args: &[String], flag: &str) -> Option<usize> {
     parse_string_flag(args, flag).and_then(|v| v.parse::<usize>().ok())
 }
 
-fn parse_u8_flag(args: &[String], flag: &str) -> Option<u8> {
-    parse_string_flag(args, flag).and_then(|v| v.parse::<u8>().ok())
-}
-
 fn parse_u64_flag(args: &[String], flag: &str) -> Option<u64> {
     parse_string_flag(args, flag).and_then(|v| v.parse::<u64>().ok())
-}
-
-fn parse_f64_flag(args: &[String], flag: &str) -> Option<f64> {
-    parse_string_flag(args, flag).and_then(|v| v.parse::<f64>().ok())
 }
 
 fn parse_bool_flag(args: &[String], flag: &str) -> Option<bool> {
@@ -786,6 +876,7 @@ fn emit_snapshot_json(
             watched: d.watched,
             warn_percent: d.warn_percent,
             critical_percent: d.critical_percent,
+            no_limit: d.warn_percent.is_none() && d.critical_percent.is_none(),
             notes: config.notes_for(&NoteSubject::disk(&d.mount_point)),
         })
         .collect();
@@ -805,6 +896,7 @@ fn emit_snapshot_json(
             total_human: format_bytes(t.total_bytes),
             threshold_gb: t.threshold_gb,
             threshold_bytes: t.threshold_bytes,
+            no_limit: t.threshold_gb.is_none(),
             severity: t.severity,
             match_count: t.match_count,
             hits: t
@@ -930,6 +1022,9 @@ fn print_text_report(
             d.file_system,
             note_suffix(note_count(&subject))
         );
+        if d.watched && d.warn_percent.is_none() && d.critical_percent.is_none() {
+            println!("      No limit set");
+        }
         if !d.watched
             && let Some(reason) = config
                 .notes_for(&subject)
@@ -955,11 +1050,13 @@ fn print_text_report(
             continue;
         }
         println!(
-            "  [{:<8}] {:<24} {:>9}  (limit {:>4.1} GB, {} match{}){}",
+            "  [{:<8}] {:<24} {:>9}  ({}, {} match{}){}",
             sev_str(t.severity),
             t.name,
             format_bytes(t.total_bytes),
-            t.threshold_gb,
+            t.threshold_gb
+                .map(|gb| format!("limit {gb:>4.1} GB"))
+                .unwrap_or_else(|| "No limit set".into()),
             t.match_count,
             if t.match_count == 1 { "" } else { "es" },
             note_suffix(note_count(&NoteSubject::target(&t.id)))
@@ -1219,6 +1316,7 @@ fn handle_disk_cmd(args: &[String], json: bool) {
                         "watched": d.watched,
                         "warn_percent": d.warn_percent,
                         "critical_percent": d.critical_percent,
+                        "no_limit": d.warn_percent.is_none() && d.critical_percent.is_none(),
                         "used_percent": (d.used_percent * 10.0).round() / 10.0,
                         "notes": cfg.notes_for(&NoteSubject::disk(&d.mount_point)),
                     })
@@ -1229,11 +1327,10 @@ fn handle_disk_cmd(args: &[String], json: bool) {
         } else {
             for d in &disks {
                 println!(
-                    "{:<28} {}  warn {}% / critical {}%  ({:.1}% used){}",
+                    "{:<28} {}  {}  ({:.1}% used){}",
                     d.mount_point,
                     if d.watched { "watched" } else { "OFF    " },
-                    d.warn_percent.unwrap_or(cfg.disk_warn_percent),
-                    d.critical_percent.unwrap_or(cfg.disk_critical_percent),
+                    disk_limit_text(d.warn_percent, d.critical_percent),
                     d.used_percent,
                     note_suffix(cfg.notes_for(&NoteSubject::disk(&d.mount_point)).len())
                 );
@@ -1274,9 +1371,11 @@ fn handle_disk_cmd(args: &[String], json: bool) {
             if critical.is_some() {
                 s.critical_percent = critical;
             }
-            let w = s.warn_percent.unwrap_or(global_warn);
-            let c = s.critical_percent.unwrap_or(global_critical);
-            if w >= c {
+            if let (Some(w), Some(c)) = (
+                s.warn_percent.or(global_warn),
+                s.critical_percent.or(global_critical),
+            ) && w >= c
+            {
                 die(&format!("Warning ({w}%) must be below critical ({c}%) for {mount}"));
             }
         }
@@ -1300,11 +1399,11 @@ fn handle_disk_cmd(args: &[String], json: bool) {
             settings
                 .warn_percent
                 .map(|v| format!("{v}%"))
-                .unwrap_or_else(|| "default".into()),
+                .unwrap_or_else(|| "global".into()),
             settings
                 .critical_percent
                 .map(|v| format!("{v}%"))
-                .unwrap_or_else(|| "default".into()),
+                .unwrap_or_else(|| "global".into()),
         );
         if !settings.enabled
             && cfg.latest_decision(&NoteSubject::disk(&mount)).is_none()
@@ -1388,17 +1487,18 @@ USAGE:
 SUBCOMMANDS:
   status [--json]
       Show whether disk-monitor is configured, current config, detected project
-      roots, and available preset targets.
+      roots, available preset targets, and what still needs a limit.
 
   init [--presets] [--detect-roots] [--force] [--json]
       Create config.toml. Starts empty unless --presets and/or --detect-roots are set.
+      Sets no limits.
 
   show [--json]
       Print the current config.toml.
 
   set [OPTIONS] [--json]
-      --disk-warn <1-99>             Disk warning threshold (%)
-      --disk-critical <1-99>         Disk critical threshold (%)
+      --disk-warn <1-99|none>        Disk warning threshold (%); no built-in value
+      --disk-critical <1-99|none>    Disk critical threshold (%); no built-in value
       --scan-interval <minutes>      Background scan interval
       --alert-cooldown <minutes>     Notification cooldown
       --notifications <true|false>   Enable/disable desktop notifications
@@ -1413,12 +1513,12 @@ SUBCOMMANDS:
 
   target list [--presets] [--json]
   target add-preset <id|all> [--json]
-  target add --id <id> --name <name> --threshold-gb <gb>
+  target add --id <id> --name <name> [--threshold-gb <gb>]
              (--path <dir>... | --pattern <dir_name>...)
              [--category <cat>] [--description <desc>] [--disabled] [--json]
   target enable <id> [--json]
   target disable <id> [--json]
-  target threshold <id> <gb> [--json]
+  target threshold <id> <gb|none> [--json]
   target remove <id> [--json]
 
   disk list [--json]

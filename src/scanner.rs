@@ -210,8 +210,9 @@ pub struct TargetReport {
     pub description: String,
     pub enabled: bool,
     pub total_bytes: u64,
-    pub threshold_bytes: u64,
-    pub threshold_gb: f64,
+    /// The user's limit. `None`: no limit set, so the severity is always `Ok`.
+    pub threshold_bytes: Option<u64>,
+    pub threshold_gb: Option<f64>,
     pub match_count: usize,
     pub top_hits: Vec<TargetHit>,
     pub severity: Severity,
@@ -462,22 +463,20 @@ pub fn disk_report(
 /// `used_percent`; reads nothing from the disk.
 fn classify_disk(disk: &mut DiskReport, config: &AppConfig) {
     let settings = config.disk_settings(&disk.mount_point);
-    let warn = settings.warn_percent.unwrap_or(config.disk_warn_percent);
-    let critical = settings
-        .critical_percent
-        .unwrap_or(config.disk_critical_percent);
+    let (warn, critical) = config.disk_limits(&disk.mount_point);
+    let over = |limit: Option<u8>| limit.is_some_and(|l| disk.used_percent >= l as f64);
     disk.severity = if !settings.enabled {
         Severity::Ok
-    } else if disk.used_percent >= critical as f64 {
+    } else if over(critical) {
         Severity::Critical
-    } else if disk.used_percent >= warn as f64 {
+    } else if over(warn) {
         Severity::Warning
     } else {
         Severity::Ok
     };
     disk.watched = settings.enabled;
-    disk.warn_percent = Some(warn);
-    disk.critical_percent = Some(critical);
+    disk.warn_percent = warn;
+    disk.critical_percent = critical;
 }
 
 /// The order of disks in a snapshot: worst first, then by mount point.
@@ -489,8 +488,15 @@ pub fn sort_disks(disks: &mut [DiskReport]) {
     });
 }
 
-/// Warning at the threshold, critical at twice the threshold.
-fn target_severity(total_bytes: u64, threshold_bytes: u64) -> Severity {
+fn limit_bytes(threshold_gb: Option<f64>) -> Option<u64> {
+    threshold_gb.map(|gb| (gb * BYTES_PER_GIB) as u64)
+}
+
+/// Warning at the threshold, critical at twice the threshold. No threshold, no alert.
+fn target_severity(total_bytes: u64, threshold_bytes: Option<u64>) -> Severity {
+    let Some(threshold_bytes) = threshold_bytes else {
+        return Severity::Ok;
+    };
     if total_bytes >= threshold_bytes.saturating_mul(2) && threshold_bytes > 0 {
         Severity::Critical
     } else if total_bytes >= threshold_bytes && threshold_bytes > 0 {
@@ -528,7 +534,7 @@ pub fn target_report(target: &WatchTarget, measured: TargetMeasurement) -> Targe
     if !target.enabled {
         return disabled_target_report(target);
     }
-    let threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
+    let threshold_bytes = limit_bytes(target.threshold_gb);
     TargetReport {
         id: target.id.clone(),
         name: target.name.clone(),
@@ -554,7 +560,7 @@ fn disabled_target_report(target: &WatchTarget) -> TargetReport {
         description: target.description.clone(),
         enabled: false,
         total_bytes: 0,
-        threshold_bytes: (target.threshold_gb * BYTES_PER_GIB) as u64,
+        threshold_bytes: limit_bytes(target.threshold_gb),
         threshold_gb: target.threshold_gb,
         match_count: 0,
         top_hits: Vec::new(),
@@ -595,7 +601,7 @@ pub fn reclassify(snapshot: &mut ScanSnapshot, config: &AppConfig) -> bool {
             report.category = target.category.clone();
             report.description = target.description.clone();
             report.threshold_gb = target.threshold_gb;
-            report.threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
+            report.threshold_bytes = limit_bytes(target.threshold_gb);
             report.severity = target_severity(report.total_bytes, report.threshold_bytes);
             report
         })
@@ -1356,7 +1362,7 @@ mod tests {
             category: String::new(),
             description: String::new(),
             enabled,
-            threshold_gb: gb,
+            threshold_gb: Some(gb),
             builtin: false,
             kind: WatchKind::Paths { paths: vec![dir.display().to_string()] },
         };
@@ -1367,9 +1373,9 @@ mod tests {
         assert!(bytes > 0);
 
         // A lower threshold, and disk thresholds that every used disk passes.
-        config.targets[0].threshold_gb = bytes as f64 / BYTES_PER_GIB * 0.75;
-        config.disk_warn_percent = 1;
-        config.disk_critical_percent = 2;
+        config.targets[0].threshold_gb = Some(bytes as f64 / BYTES_PER_GIB * 0.75);
+        config.disk_warn_percent = Some(1);
+        config.disk_critical_percent = Some(2);
         assert!(reclassify(&mut snap, &config));
         let t = snap.targets.iter().find(|t| t.id == "t").unwrap();
         assert_eq!(t.total_bytes, bytes, "same measurement");
@@ -1389,6 +1395,35 @@ mod tests {
         config.targets[0].enabled = true;
         assert!(!reclassify(&mut snap, &config));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_target_or_disk_without_a_limit_is_measured_and_never_alerts() {
+        use crate::config::{WatchKind, WatchTarget};
+        let dir = std::env::temp_dir().join(format!("disk-monitor-nolimit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), vec![1u8; 10_000]).unwrap();
+        let mut config = AppConfig::default();
+        config.targets = vec![WatchTarget {
+            id: "t".into(),
+            name: "t".into(),
+            category: String::new(),
+            description: String::new(),
+            enabled: true,
+            threshold_gb: None,
+            builtin: false,
+            kind: WatchKind::Paths { paths: vec![dir.display().to_string()] },
+        }];
+        let snap = run_scan_with_options(&config, ScanOptions::default());
+        assert!(snap.targets[0].total_bytes > 0);
+        assert_eq!(snap.targets[0].threshold_bytes, None);
+        assert_eq!(snap.targets[0].severity, Severity::Ok);
+
+        let full = disk_report("d".into(), "/full".into(), "ext4".into(), 100, 0, &config);
+        assert_eq!((full.warn_percent, full.critical_percent), (None, None));
+        assert_eq!(full.severity, Severity::Ok);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1412,7 +1447,7 @@ mod tests {
             category: String::new(),
             description: String::new(),
             enabled: true,
-            threshold_gb: 15.0,
+            threshold_gb: Some(15.0),
             builtin: false,
             kind: WatchKind::Paths {
                 paths: vec![dir.display().to_string(), DOCKER_ROOT.into()],
