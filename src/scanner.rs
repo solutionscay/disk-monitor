@@ -626,7 +626,7 @@ pub fn dir_size_and_mtime(path: &Path) -> (u64, Option<DateTime<Local>>) {
 fn measure_dir(path: &Path, issues: &mut IssueLog) -> (u64, Option<DateTime<Local>>) {
     if path.is_file() {
         return match fs::symlink_metadata(path) {
-            Ok(m) => (m.len(), m.modified().ok().map(DateTime::<Local>::from)),
+            Ok(m) => (disk_usage(&m), m.modified().ok().map(DateTime::<Local>::from)),
             Err(err) => {
                 issues.record_io(path, &err);
                 (0, None)
@@ -657,7 +657,7 @@ fn measure_dir(path: &Path, issues: &mut IssueLog) -> (u64, Option<DateTime<Loca
             }
         };
         {
-            total = total.saturating_add(meta.len());
+            total = total.saturating_add(disk_usage(&meta));
             if let Ok(mtime) = meta.modified()
                 && newest.is_none_or(|prev| mtime > prev)
             {
@@ -666,6 +666,20 @@ fn measure_dir(path: &Path, issues: &mut IssueLog) -> (u64, Option<DateTime<Loca
         }
     }
     (total, newest.map(DateTime::<Local>::from))
+}
+
+/// Space a file takes on disk. On Unix this is the allocated blocks (like `du`), so sparse
+/// files such as VM disk images count with what they use, not their apparent size.
+fn disk_usage(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
 }
 
 /// Format bytes as a compact human-readable string (e.g. `14.2 GB`, `820 MB`).
@@ -719,6 +733,23 @@ mod tests {
         let disks = scan_disks(&AppConfig::default());
         assert!(disks.iter().any(|d| d.mount_point == "/"));
         assert!(!disks.iter().any(|d| d.mount_point.starts_with("/System/Volumes/")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_files_count_allocated_size() {
+        let base = std::env::temp_dir().join(format!("disk-monitor-sparse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f = fs::File::create(base.join("disk.img")).unwrap();
+        f.set_len(10 * 1024 * 1024 * 1024).unwrap(); // 10 GiB apparent, nothing written
+        drop(f);
+        fs::write(base.join("real.bin"), vec![1u8; 64 * 1024]).unwrap();
+
+        let (bytes, _) = dir_size_and_mtime(&base);
+        let _ = fs::remove_dir_all(&base);
+        assert!(bytes >= 64 * 1024, "real data counted: {bytes}");
+        assert!(bytes < 16 * 1024 * 1024, "sparse file counted at apparent size: {bytes}");
     }
 
     #[test]
