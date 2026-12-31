@@ -196,14 +196,18 @@ fn send_desktop_notification(title: &str, body: &str, severity: Severity) -> boo
         Severity::Ok => "drive-harddisk",
     };
 
-    Notification::new()
+    let mut notification = Notification::new();
+    notification
         .appname("Disk Monitor")
         .summary(title)
         .body(body)
-        .icon(icon)
-        .urgency(urgency)
-        .show()
-        .is_ok()
+        .icon(icon);
+    // `urgency` is only available on XDG (Linux/BSD) notification backends.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    notification.urgency(urgency);
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = urgency;
+    notification.show().is_ok()
 }
 
 #[cfg(test)]
