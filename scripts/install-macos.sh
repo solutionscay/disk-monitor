@@ -75,12 +75,12 @@ if [[ -z "$IDENTITY" ]]; then
 fi
 if [[ -n "$IDENTITY" ]]; then
   echo "==> Signing with identity $IDENTITY"
-  codesign --force --sign "$IDENTITY" --timestamp=none "$APP"
+  codesign --force --options runtime --sign "$IDENTITY" --timestamp=none "$APP"
 else
   echo "==> No code-signing identity found: signing ad hoc."
   echo "    macOS will ask for privacy permissions again after each rebuild."
   echo "    Do not give an ad hoc build Full Disk Access."
-  codesign --force --sign - "$APP"
+  codesign --force --options runtime --sign - "$APP"
 fi
 codesign --verify --strict "$APP"
 echo "    $(codesign -dr - "$APP" 2>&1 | grep designated)"
