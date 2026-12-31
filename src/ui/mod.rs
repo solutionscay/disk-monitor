@@ -3,7 +3,7 @@ pub mod harbor;
 use crate::alerts::AlertEngine;
 use crate::tray::TrayController;
 use disk_monitor::config::{
-    AppConfig, ConfigFingerprint, Note, NoteKind, NoteSubject, WatchKind, WatchTarget,
+    AppConfig, ConfigFingerprint, ConfigUpdateError, Note, NoteKind, NoteSubject, WatchKind, WatchTarget,
     config_path, default_watch_targets,
 };
 use disk_monitor::scanner::{
@@ -125,30 +125,28 @@ impl SharedMonitor {
         path: &std::path::Path,
         f: impl FnOnce(&mut AppConfig),
     ) -> bool {
-        let _lock = disk_monitor::config::lock_config_file(path);
-        match AppConfig::try_load_existing_from(path) {
-            Ok(Some(cfg)) => self.config = cfg,
-            // No file: build on the settings in memory and create it.
-            Ok(None) => {}
-            Err(err) => {
+        // No file: build on the settings in memory and create it.
+        let in_memory = self.config.clone();
+        let saved = match disk_monitor::config::update_config_at(path, || in_memory, f) {
+            Ok(update) => {
+                self.config = update.config;
+                self.config_fingerprint = update.fingerprint;
+                self.status_message = None;
+                true
+            }
+            Err(ConfigUpdateError::Load(err)) => {
                 self.status_message =
                     Some(format!("Change not saved. Fix config.toml first: {err}"));
                 self.bump();
                 return false;
             }
-        }
-        f(&mut self.config);
-        let saved = match self.config.save_to(path) {
-            Ok(()) => {
-                self.status_message = None;
-                true
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Config save failed: {err}"));
+            Err(ConfigUpdateError::Save { config, error }) => {
+                self.config = config;
+                self.config_fingerprint = ConfigFingerprint::of(path);
+                self.status_message = Some(format!("Config save failed: {error}"));
                 false
             }
         };
-        self.config_fingerprint = ConfigFingerprint::of(path);
         self.bump();
         saved
     }

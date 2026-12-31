@@ -574,6 +574,51 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
     ]
 }
 
+/// The result of [`update_config_at`]: the config as saved, the fingerprint of the saved
+/// file, and the value the edit returned.
+#[derive(Debug)]
+pub struct ConfigUpdate<T> {
+    pub config: AppConfig,
+    pub fingerprint: Option<ConfigFingerprint>,
+    pub value: T,
+}
+
+/// Why [`update_config_at`] saved nothing.
+#[derive(Debug)]
+pub enum ConfigUpdateError {
+    /// `config.toml` exists but cannot be read or parsed. Nothing was changed.
+    Load(String),
+    /// The edit was applied, but the save failed. `config` holds the edited settings.
+    Save { config: AppConfig, error: String },
+}
+
+/// Change the config file in one step, for the app and the CLI alike: take the config
+/// lock, load the file once, apply `edit`, save, and release the lock. Read any input
+/// (stdin, files) before calling this, so the lock is held only for the change itself.
+///
+/// If the file does not exist, `edit` starts from `if_missing()`.
+pub fn update_config_at<T>(
+    path: &Path,
+    if_missing: impl FnOnce() -> AppConfig,
+    edit: impl FnOnce(&mut AppConfig) -> T,
+) -> Result<ConfigUpdate<T>, ConfigUpdateError> {
+    let _lock = lock_config_file(path);
+    let mut config = match AppConfig::try_load_existing_from(path) {
+        Ok(Some(config)) => config,
+        Ok(None) => if_missing(),
+        Err(err) => return Err(ConfigUpdateError::Load(err)),
+    };
+    let value = edit(&mut config);
+    if let Err(error) = config.save_to(path) {
+        return Err(ConfigUpdateError::Save { config, error });
+    }
+    Ok(ConfigUpdate {
+        fingerprint: ConfigFingerprint::of(path),
+        config,
+        value,
+    })
+}
+
 /// Hold an exclusive lock on `<config>.lock` while it lives. Take it around every
 /// load-change-save of the config, so the app and the CLI never write over each other.
 /// The lock is on a sidecar file because a save replaces `config.toml` itself.
