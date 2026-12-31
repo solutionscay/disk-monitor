@@ -66,6 +66,19 @@ pub enum ScanIssueKind {
     Other,
 }
 
+impl ScanIssueKind {
+    /// The kind of an I/O error, for the scan and the project root check alike.
+    fn of(err: &std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            // macOS privacy controls (TCC) deny with EPERM, which std maps to "other".
+            _ if err.raw_os_error() == Some(1) => Self::PermissionDenied,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// A path the scanner could not read. Its size is not included in the totals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanIssue {
@@ -88,39 +101,36 @@ struct IssueLog {
 }
 
 impl IssueLog {
+    /// Count an issue, and build its sample only while fewer than [`MAX_ISSUES_KEPT`] are
+    /// kept.
+    fn push_with(&mut self, sample: impl FnOnce() -> ScanIssue) {
+        self.count += 1;
+        if self.kept.len() < MAX_ISSUES_KEPT {
+            self.kept.push(sample());
+        }
+    }
+
     fn record_io(&mut self, path: &Path, err: &std::io::Error) {
-        let kind = match err.kind() {
-            std::io::ErrorKind::PermissionDenied => ScanIssueKind::PermissionDenied,
-            std::io::ErrorKind::NotFound => ScanIssueKind::NotFound,
-            // macOS privacy controls (TCC) deny with EPERM, which std maps to "other".
-            _ if err.raw_os_error() == Some(1) => ScanIssueKind::PermissionDenied,
-            _ => ScanIssueKind::Other,
-        };
+        let kind = ScanIssueKind::of(err);
         // A file that vanished mid-scan (caches churn) is not a problem worth reporting.
         if kind == ScanIssueKind::NotFound {
             return;
         }
-        self.count += 1;
-        if self.kept.len() < MAX_ISSUES_KEPT {
-            self.kept.push(ScanIssue {
-                path: path.to_path_buf(),
-                kind,
-                message: err.to_string(),
-                hint: permission_hint(path, kind, is_privacy_block(err)),
-            });
-        }
+        self.push_with(|| ScanIssue {
+            path: path.to_path_buf(),
+            kind,
+            message: err.to_string(),
+            hint: permission_hint(path, kind, is_privacy_block(err)),
+        });
     }
 
     fn record(&mut self, path: &Path, kind: ScanIssueKind, message: String, hint: Option<String>) {
-        self.count += 1;
-        if self.kept.len() < MAX_ISSUES_KEPT {
-            self.kept.push(ScanIssue {
-                path: path.to_path_buf(),
-                kind,
-                message,
-                hint,
-            });
-        }
+        self.push_with(|| ScanIssue {
+            path: path.to_path_buf(),
+            kind,
+            message,
+            hint,
+        });
     }
 
     fn record_walk(&mut self, fallback: &Path, err: &walkdir::Error) {
@@ -274,12 +284,13 @@ impl ScanSnapshot {
 
     /// Distinct fix-it hints across all unreadable paths, in first-seen order.
     pub fn permission_hints(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         self.root_issues
             .iter()
             .chain(self.targets.iter().filter(|t| t.enabled).flat_map(|t| &t.unreadable))
-            .filter_map(|i| i.hint.clone())
-            .filter(|h| seen.insert(h.clone()))
+            .filter_map(|i| i.hint.as_deref())
+            .filter(|h| seen.insert(h))
+            .map(str::to_string)
             .collect()
     }
 
@@ -546,12 +557,8 @@ fn resolve_project_roots(config: &AppConfig) -> (Vec<PathBuf>, Vec<ScanIssue>) {
         match fs::read_dir(&path) {
             Ok(_) => roots.push(path),
             Err(err) => {
-                let kind = match err.kind() {
-                    std::io::ErrorKind::NotFound => ScanIssueKind::NotFound,
-                    std::io::ErrorKind::PermissionDenied => ScanIssueKind::PermissionDenied,
-                    _ if err.raw_os_error() == Some(1) => ScanIssueKind::PermissionDenied,
-                    _ => ScanIssueKind::Other,
-                };
+                // A missing root stays visible, unlike a file that vanished mid-scan.
+                let kind = ScanIssueKind::of(&err);
                 issues.push(ScanIssue {
                     hint: permission_hint(&path, kind, is_privacy_block(&err)).or_else(|| {
                         (kind == ScanIssueKind::NotFound).then(|| {
