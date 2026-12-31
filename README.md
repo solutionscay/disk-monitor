@@ -27,7 +27,9 @@ The script builds the release binaries and installs:
 - `~/Applications/Disk Monitor.app`: the GUI, bundle id `com.solutionscay.disk-monitor`.
 - `~/.cargo/bin/disk-monitor-cli`: the CLI.
 
-Run it again after each `git pull` to update. The bundle is signed ad hoc with a designated requirement on its bundle id, so the privacy permissions you give stay valid after a rebuild.
+Run it again after each `git pull` to update.
+
+**Signing.** The script signs the bundle with a code-signing certificate from your keychain: `--identity`, `$DISK_MONITOR_SIGN_IDENTITY`, or the first *Developer ID Application* or *Apple Development* identity it finds. macOS stores privacy permissions against the bundle id and that certificate, so they stay valid after a rebuild, and no other program can claim them. With no identity, the bundle is signed ad hoc: macOS asks for permissions again after each rebuild. Do not give an ad hoc build Full Disk Access.
 
 **Permissions.** The scanner reads your project roots and caches. macOS may ask once for access to Documents, Desktop, Downloads or removable volumes, depending on where your project roots are. While a prompt is open, the scan waits for your answer. To measure the Trash, add the app to System Settings → Privacy & Security → Full Disk Access.
 
