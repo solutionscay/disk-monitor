@@ -578,16 +578,26 @@ fn scan_targets_in_roots(
     roots: &[PathBuf],
     options: ScanOptions,
 ) -> Vec<TargetReport> {
+    // All enabled pattern targets are found in one walk per root.
+    let pattern_targets: Vec<(usize, &[String])> = config
+        .targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.enabled)
+        .filter_map(|(i, t)| match &t.kind {
+            WatchKind::ProjectPattern { dir_names } => Some((i, dir_names.as_slice())),
+            WatchKind::Paths { .. } => None,
+        })
+        .collect();
+    let mut found = discover_patterns(roots, &pattern_targets, config.project_scan_max_depth);
+
     let mut reports: Vec<TargetReport> = config
         .targets
         .iter()
-        .map(|target| {
-            scan_single_target(
-                target,
-                roots,
-                config.project_scan_max_depth,
-                options.max_hits_per_target,
-            )
+        .enumerate()
+        .map(|(i, target)| {
+            let pattern_result = found.iter_mut().find(|(ix, _)| *ix == i).map(|(_, r)| std::mem::take(r));
+            scan_single_target(target, pattern_result, options.max_hits_per_target)
         })
         .collect();
 
@@ -595,10 +605,10 @@ fn scan_targets_in_roots(
     reports
 }
 
+/// Build a target's report. A pattern target gets its matches from [`discover_patterns`].
 fn scan_single_target(
     target: &WatchTarget,
-    project_roots: &[PathBuf],
-    max_depth: usize,
+    pattern_result: Option<PatternResult>,
     max_hits: Option<usize>,
 ) -> TargetReport {
     let threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
@@ -606,11 +616,14 @@ fn scan_single_target(
         return disabled_target_report(target);
     }
 
-    let mut issues = IssueLog::default();
-    let mut hits: Vec<TargetHit> = match &target.kind {
-        WatchKind::Paths { paths } => scan_explicit_paths(paths, &mut issues),
-        WatchKind::ProjectPattern { dir_names } => {
-            scan_project_patterns(project_roots, dir_names, max_depth, &mut issues)
+    let (mut hits, issues) = match &target.kind {
+        WatchKind::Paths { paths } => {
+            let mut issues = IssueLog::default();
+            (scan_explicit_paths(paths, &mut issues), issues)
+        }
+        WatchKind::ProjectPattern { .. } => {
+            let r = pattern_result.unwrap_or_default();
+            (r.hits, r.issues)
         }
     };
 
@@ -779,61 +792,111 @@ pub fn apply_docker_cache(
     changed
 }
 
-fn scan_project_patterns(
+/// The matches and unreadable paths of one pattern target.
+#[derive(Debug, Default)]
+struct PatternResult {
+    hits: Vec<TargetHit>,
+    issues: IssueLog,
+}
+
+/// Find the directories of all pattern targets in one depth-limited walk per root.
+///
+/// `targets` are (target index, directory names). At each directory the walk knows which
+/// targets can still match below it: a match ends the search inside that directory for
+/// that target only, and the walk does not enter a directory where no target is left.
+/// `.git` is never entered. Each matched directory is measured in full, whatever the
+/// depth limit. Each target keeps its own deduplication and unreadable paths, as if it
+/// had walked alone.
+fn discover_patterns(
     roots: &[PathBuf],
-    dir_names: &[String],
+    targets: &[(usize, &[String])],
     max_depth: usize,
-    issues: &mut IssueLog,
-) -> Vec<TargetHit> {
-    let wanted: HashSet<&str> = dir_names.iter().map(String::as_str).collect();
-    let mut seen = HashSet::new();
-    let mut hits = Vec::new();
+) -> Vec<(usize, PatternResult)> {
+    let mut results: Vec<(usize, PatternResult)> =
+        targets.iter().map(|(i, _)| (*i, PatternResult::default())).collect();
+    // A u64 mask holds 64 targets; more than that run in groups.
+    for (group_no, group) in targets.chunks(64).enumerate() {
+        let base = group_no * 64;
+        let all: u64 = if group.len() == 64 { u64::MAX } else { (1u64 << group.len()) - 1 };
+        let mut by_name: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+        for (bit, (_, names)) in group.iter().enumerate() {
+            for name in names.iter() {
+                *by_name.entry(name.as_str()).or_default() |= 1 << bit;
+            }
+        }
+        let mut seen: Vec<HashSet<PathBuf>> = vec![HashSet::new(); group.len()];
+        let record_for = |mask: u64, results: &mut Vec<(usize, PatternResult)>, f: &mut dyn FnMut(&mut IssueLog)| {
+            for bit in 0..group.len() {
+                if mask & (1 << bit) != 0 {
+                    f(&mut results[base + bit].1.issues);
+                }
+            }
+        };
 
-    for root in roots {
-        let mut iter = WalkDir::new(root)
-            .follow_links(false)
-            .max_depth(max_depth)
-            .into_iter();
-
-        while let Some(entry_res) = iter.next() {
-            let entry = match entry_res {
-                Ok(entry) => entry,
-                Err(err) => {
-                    issues.record_walk(root, &err);
+        for root in roots {
+            // (directory, targets still searched inside it), one entry per depth.
+            let mut open: Vec<(PathBuf, u64)> = vec![(root.clone(), all)];
+            let mut iter = WalkDir::new(root)
+                .follow_links(false)
+                .max_depth(max_depth)
+                .into_iter();
+            while let Some(entry_res) = iter.next() {
+                let entry = match entry_res {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        // An error reading a directory's contents belongs to the targets
+                        // searched inside it; any other error to those searched beside it.
+                        let depth = err.depth();
+                        let mask = match (err.path(), open.get(depth)) {
+                            (Some(p), Some((dir, m))) if p == dir => *m,
+                            _ => open.get(depth.saturating_sub(1)).map_or(all, |(_, m)| *m),
+                        };
+                        record_for(mask, &mut results, &mut |log| log.record_walk(root, &err));
+                        continue;
+                    }
+                };
+                if !entry.file_type().is_dir() || entry.depth() == 0 {
                     continue;
                 }
-            };
-            if !entry.file_type().is_dir() || entry.depth() == 0 {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if name == ".git" {
-                iter.skip_current_dir();
-                continue;
-            }
-            if wanted.contains(name.as_ref()) {
-                let path = entry.path().to_path_buf();
-                // Do not search inside a matched artifact directory for nested matches.
-                iter.skip_current_dir();
-                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if !seen.insert(canon) {
+                let depth = entry.depth();
+                open.truncate(depth);
+                let mask = open.last().map_or(0, |(_, m)| *m);
+                let name = entry.file_name().to_string_lossy();
+                if name == ".git" {
+                    iter.skip_current_dir();
                     continue;
                 }
-                let (bytes, modified_at) = measure_dir(&path, issues);
-                if bytes > 0 {
-                    hits.push(TargetHit {
-                        path,
-                        bytes,
-                        modified_at,
-                        source: None,
-                        measured_at: None,
-                    });
+                let matched = by_name.get(name.as_ref()).copied().unwrap_or(0) & mask;
+                if matched != 0 {
+                    let path = entry.path().to_path_buf();
+                    let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    for bit in 0..group.len() {
+                        if matched & (1 << bit) == 0 || !seen[bit].insert(canon.clone()) {
+                            continue;
+                        }
+                        let result = &mut results[base + bit].1;
+                        let (bytes, modified_at) = measure_dir(&path, &mut result.issues);
+                        if bytes > 0 {
+                            result.hits.push(TargetHit {
+                                path: path.clone(),
+                                bytes,
+                                modified_at,
+                                source: None,
+                                measured_at: None,
+                            });
+                        }
+                    }
+                }
+                let inside = mask & !matched;
+                if inside == 0 {
+                    iter.skip_current_dir();
+                } else {
+                    open.push((entry.path().to_path_buf(), inside));
                 }
             }
         }
     }
-
-    hits
+    results
 }
 
 /// Recursively sum file sizes and find the newest modification time inside `path`
@@ -1240,5 +1303,116 @@ mod tests {
         assert_eq!(t.unreadable.iter().filter(|i| i.message.contains("no docker")).count(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The walk before review finding 2: one walk per target. Kept here only to check that
+    /// the single walk finds the same directories, sizes and unreadable paths.
+    fn scan_project_patterns(
+        roots: &[PathBuf],
+        dir_names: &[String],
+        max_depth: usize,
+        issues: &mut IssueLog,
+    ) -> Vec<TargetHit> {
+        let wanted: HashSet<&str> = dir_names.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        let mut hits = Vec::new();
+    
+        for root in roots {
+            let mut iter = WalkDir::new(root)
+                .follow_links(false)
+                .max_depth(max_depth)
+                .into_iter();
+    
+            while let Some(entry_res) = iter.next() {
+                let entry = match entry_res {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        issues.record_walk(root, &err);
+                        continue;
+                    }
+                };
+                if !entry.file_type().is_dir() || entry.depth() == 0 {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy();
+                if name == ".git" {
+                    iter.skip_current_dir();
+                    continue;
+                }
+                if wanted.contains(name.as_ref()) {
+                    let path = entry.path().to_path_buf();
+                    // Do not search inside a matched artifact directory for nested matches.
+                    iter.skip_current_dir();
+                    let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if !seen.insert(canon) {
+                        continue;
+                    }
+                    let (bytes, modified_at) = measure_dir(&path, issues);
+                    if bytes > 0 {
+                        hits.push(TargetHit {
+                            path,
+                            bytes,
+                            modified_at,
+                            source: None,
+                            measured_at: None,
+                        });
+                    }
+                }
+            }
+        }
+    
+        hits
+    }
+
+    /// Review finding 2: one walk per root finds what one walk per target found.
+    #[test]
+    fn one_walk_finds_what_per_target_walks_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("disk-monitor-onewalk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mk = |rel: &str, bytes: usize| {
+            let p = root.join(rel);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("f"), vec![1u8; bytes]).unwrap();
+        };
+        mk("app/node_modules", 5_000);
+        mk("app/node_modules/pkg/target", 7_000); // nested: rust target inside node_modules
+        mk("app/node_modules/pkg/node_modules", 3_000); // nested match for the same target
+        mk("rs/target", 9_000);
+        mk("rs/.git/target", 1_000); // never entered
+        mk("py/.venv", 2_000);
+        mk("py/.venv/lib/__pycache__", 1_000); // nested match for the same target
+        mk("deep/a/b/c/d/e/target", 4_000); // beyond depth 4
+        mk("locked/x", 10);
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(root.join("rs"), root.join("rs-link")).unwrap();
+
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rust = names(&["target"]);
+        let node = names(&["node_modules"]);
+        let py = names(&[".venv", "__pycache__"]);
+        let targets: Vec<(usize, &[String])> = vec![(0, &rust), (1, &node), (2, &py)];
+        let roots = vec![root.clone(), root.join("rs")]; // overlapping roots: dedup
+        let new = discover_patterns(&roots, &targets, 4);
+        for (ix, dirs) in [(0usize, &rust), (1, &node), (2, &py)] {
+            let mut old_issues = IssueLog::default();
+            let mut old = scan_project_patterns(&roots, dirs, 4, &mut old_issues);
+            let mut got = new.iter().find(|(i, _)| *i == ix).unwrap().1.hits.clone();
+            old.sort_by(|a, b| a.path.cmp(&b.path));
+            got.sort_by(|a, b| a.path.cmp(&b.path));
+            let paths = |h: &[TargetHit]| h.iter().map(|h| (h.path.clone(), h.bytes)).collect::<Vec<_>>();
+            assert_eq!(paths(&got), paths(&old), "target {ix}");
+            let issues = &new.iter().find(|(i, _)| *i == ix).unwrap().1.issues;
+            assert_eq!(issues.count, old_issues.count, "target {ix} issue count");
+            let ip = |l: &IssueLog| l.kept.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+            assert_eq!(ip(issues), ip(&old_issues), "target {ix} issue paths");
+        }
+        // The nested target inside node_modules is found for the rust target.
+        let rust_hits = &new.iter().find(|(i, _)| *i == 0).unwrap().1.hits;
+        assert!(rust_hits.iter().any(|h| h.path.ends_with("node_modules/pkg/target")));
+        assert!(!rust_hits.iter().any(|h| h.path.components().any(|c| c.as_os_str() == ".git")));
+
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }
