@@ -227,14 +227,32 @@ const MACOS_BUNDLE_ID: &str = "com.solutionscay.disk-monitor";
 /// and blocks until the user answers it. Setting the application first skips the lookup for
 /// the rest of the process, even if the bundle id is not registered (for example when the
 /// bare binary runs via `cargo run`). On other platforms this does nothing.
+///
+/// On macOS, inside `Disk Monitor.app`, notifications go through `UNUserNotificationCenter`
+/// and this asks for permission once (it blocks until the user answers).
 pub fn init_desktop_notifications() {
     #[cfg(target_os = "macos")]
-    if let Err(err) = notify_rust::set_application(MACOS_BUNDLE_ID) {
-        eprintln!("disk-monitor: notifications will use the default sender: {err}");
+    {
+        if crate::macos_notify::available() {
+            crate::macos_notify::init();
+        } else if let Err(err) = notify_rust::set_application(MACOS_BUNDLE_ID) {
+            eprintln!("disk-monitor: notifications will use the default sender: {err}");
+        }
     }
 }
 
 pub fn send_desktop_notification(title: &str, body: &str, severity: Severity) -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::macos_notify::available() {
+        let id = format!("disk-monitor-{}", Local::now().timestamp_nanos_opt().unwrap_or_default());
+        return match crate::macos_notify::show(&id, title, body) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("disk-monitor: notification not shown: {err}");
+                false
+            }
+        };
+    }
     let urgency = match severity {
         Severity::Critical => Urgency::Critical,
         Severity::Warning => Urgency::Normal,
