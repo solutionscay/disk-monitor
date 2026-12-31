@@ -53,6 +53,24 @@ disk-monitor-cli scan --json # do a scan and show JSON
 
 See [docs/cli.md](docs/cli.md) for the CLI, notes and demo mode.
 
+## Agent skill
+
+[skills/disk-monitor](skills/disk-monitor/SKILL.md) is a skill in the Agent Skills format. It tells an AI agent how to do the first setup (you choose every limit), how to read usage and notes, and how to clean up only what you approve. The agent needs `disk-monitor-cli` on its `PATH`.
+
+To install it, run these commands in the repository folder.
+
+```bash
+# Claude Code
+mkdir -p ~/.claude/skills
+ln -s "$PWD/skills/disk-monitor" ~/.claude/skills/disk-monitor
+
+# Codex
+mkdir -p ~/.codex/skills
+ln -s "$PWD/skills/disk-monitor" ~/.codex/skills/disk-monitor
+```
+
+For another agent, copy or link the `skills/disk-monitor` folder into its skills folder.
+
 ## Configuration
 
 | Platform | Configuration file | Last scan |
