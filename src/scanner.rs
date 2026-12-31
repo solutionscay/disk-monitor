@@ -588,7 +588,12 @@ fn scan_targets_in_roots(
             WatchKind::Paths { .. } => None,
         })
         .collect();
-    let mut found = discover_patterns(roots, &pattern_targets, config.project_scan_max_depth);
+    let mut found = discover_patterns(
+        roots,
+        &pattern_targets,
+        config.project_scan_max_depth,
+        options.max_hits_per_target,
+    );
 
     let mut reports: Vec<TargetReport> = config
         .targets
@@ -615,23 +620,21 @@ fn scan_single_target(
         return disabled_target_report(target);
     }
 
-    let (mut hits, issues) = match &target.kind {
+    let (collector, issues) = match &target.kind {
         WatchKind::Paths { paths } => {
             let mut issues = IssueLog::default();
-            (scan_explicit_paths(paths, &mut issues), issues)
+            let mut collector = HitCollector::new(max_hits);
+            for hit in scan_explicit_paths(paths, &mut issues) {
+                collector.push(hit);
+            }
+            (collector, issues)
         }
         WatchKind::ProjectPattern { .. } => {
-            let r = pattern_result.unwrap_or_default();
+            let r = pattern_result.unwrap_or_else(|| PatternResult::new(max_hits));
             (r.hits, r.issues)
         }
     };
-
-    hits.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    let total_bytes: u64 = hits.iter().map(|h| h.bytes).sum();
-    let match_count = hits.len();
-    if let Some(limit) = max_hits {
-        hits.truncate(limit);
-    }
+    let (hits, total_bytes, match_count) = collector.finish();
 
     let severity = target_severity(total_bytes, threshold_bytes);
 
@@ -791,11 +794,112 @@ pub fn apply_docker_cache(
     changed
 }
 
+/// One hit in a [`HitCollector`]'s heap: ordered by size, then by discovery order with the
+/// earlier hit ranked higher, so a later hit of equal size never pushes out an earlier one.
+#[derive(Debug)]
+struct RankedHit {
+    seq: u64,
+    hit: TargetHit,
+}
+
+impl Ord for RankedHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.hit
+            .bytes
+            .cmp(&other.hit.bytes)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+impl PartialOrd for RankedHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for RankedHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for RankedHit {}
+
+/// Collects a target's hits: the total size and count of all of them, and only the largest
+/// `limit` hits themselves (all of them without a limit). Equal sizes keep discovery order.
+#[derive(Debug, Default)]
+struct HitCollector {
+    limit: Option<usize>,
+    total: u64,
+    count: usize,
+    next_seq: u64,
+    /// Without a limit: every hit, in discovery order.
+    all: Vec<TargetHit>,
+    /// With a limit: the largest hits so far, smallest on top.
+    top: std::collections::BinaryHeap<std::cmp::Reverse<RankedHit>>,
+}
+
+impl HitCollector {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit,
+            ..Default::default()
+        }
+    }
+
+    fn push(&mut self, hit: TargetHit) {
+        self.total = self.total.saturating_add(hit.bytes);
+        self.count += 1;
+        let Some(limit) = self.limit else {
+            self.all.push(hit);
+            return;
+        };
+        if limit == 0 {
+            return;
+        }
+        let ranked = RankedHit {
+            seq: self.next_seq,
+            hit,
+        };
+        self.next_seq += 1;
+        if self.top.len() < limit {
+            self.top.push(std::cmp::Reverse(ranked));
+        } else if self.top.peek().is_some_and(|smallest| ranked > smallest.0) {
+            self.top.pop();
+            self.top.push(std::cmp::Reverse(ranked));
+        }
+    }
+
+    /// The kept hits, largest first (equal sizes in discovery order), the total size and
+    /// the number of all hits.
+    fn finish(self) -> (Vec<TargetHit>, u64, usize) {
+        let hits = match self.limit {
+            None => {
+                let mut all = self.all;
+                all.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                all
+            }
+            Some(_) => {
+                let mut top: Vec<RankedHit> = self.top.into_iter().map(|r| r.0).collect();
+                top.sort_by(|a, b| b.cmp(a));
+                top.into_iter().map(|r| r.hit).collect()
+            }
+        };
+        (hits, self.total, self.count)
+    }
+}
+
 /// The matches and unreadable paths of one pattern target.
 #[derive(Debug, Default)]
 struct PatternResult {
-    hits: Vec<TargetHit>,
+    hits: HitCollector,
     issues: IssueLog,
+}
+
+impl PatternResult {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            hits: HitCollector::new(limit),
+            issues: IssueLog::default(),
+        }
+    }
 }
 
 /// Find the directories of all pattern targets in one depth-limited walk per root.
@@ -810,9 +914,12 @@ fn discover_patterns(
     roots: &[PathBuf],
     targets: &[(usize, &[String])],
     max_depth: usize,
+    max_hits: Option<usize>,
 ) -> Vec<(usize, PatternResult)> {
-    let mut results: Vec<(usize, PatternResult)> =
-        targets.iter().map(|(i, _)| (*i, PatternResult::default())).collect();
+    let mut results: Vec<(usize, PatternResult)> = targets
+        .iter()
+        .map(|(i, _)| (*i, PatternResult::new(max_hits)))
+        .collect();
     // A u64 mask holds 64 targets; more than that run in groups.
     for (group_no, group) in targets.chunks(64).enumerate() {
         let base = group_no * 64;
@@ -1387,11 +1494,11 @@ mod tests {
         let py = names(&[".venv", "__pycache__"]);
         let targets: Vec<(usize, &[String])> = vec![(0, &rust), (1, &node), (2, &py)];
         let roots = vec![root.clone(), root.join("rs")]; // overlapping roots: dedup
-        let new = discover_patterns(&roots, &targets, 4);
+        let new = discover_patterns(&roots, &targets, 4, None);
         for (ix, dirs) in [(0usize, &rust), (1, &node), (2, &py)] {
             let mut old_issues = IssueLog::default();
             let mut old = scan_project_patterns(&roots, dirs, 4, &mut old_issues);
-            let mut got = new.iter().find(|(i, _)| *i == ix).unwrap().1.hits.clone();
+            let mut got = new.iter().find(|(i, _)| *i == ix).unwrap().1.hits.all.clone();
             old.sort_by(|a, b| a.path.cmp(&b.path));
             got.sort_by(|a, b| a.path.cmp(&b.path));
             let paths = |h: &[TargetHit]| h.iter().map(|h| (h.path.clone(), h.bytes)).collect::<Vec<_>>();
@@ -1402,11 +1509,40 @@ mod tests {
             assert_eq!(ip(issues), ip(&old_issues), "target {ix} issue paths");
         }
         // The nested target inside node_modules is found for the rust target.
-        let rust_hits = &new.iter().find(|(i, _)| *i == 0).unwrap().1.hits;
+        let rust_hits = &new.iter().find(|(i, _)| *i == 0).unwrap().1.hits.all;
         assert!(rust_hits.iter().any(|h| h.path.ends_with("node_modules/pkg/target")));
         assert!(!rust_hits.iter().any(|h| h.path.components().any(|c| c.as_os_str() == ".git")));
 
         fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Review finding 9: with a limit, the collector keeps only the largest hits, but the
+    /// result is the same as sorting all hits and cutting the list, ties included.
+    #[test]
+    fn bounded_hits_match_sort_and_truncate() {
+        let hit = |n: usize, bytes: u64| TargetHit {
+            path: PathBuf::from(format!("/p{n}")),
+            bytes,
+            modified_at: None,
+            source: None,
+            measured_at: None,
+        };
+        // Sizes with many ties, in a scrambled order.
+        let sizes: Vec<u64> = (0..200).map(|n| ((n * 7919) % 13) as u64 * 100 + 1).collect();
+        let mut all: Vec<TargetHit> = sizes.iter().enumerate().map(|(n, &b)| hit(n, b)).collect();
+        let total: u64 = sizes.iter().sum();
+        all.sort_by(|a, b| b.bytes.cmp(&a.bytes)); // stable: ties keep discovery order
+        for limit in [None, Some(0), Some(1), Some(5), Some(25), Some(500)] {
+            let mut c = HitCollector::new(limit);
+            for (n, &b) in sizes.iter().enumerate() {
+                c.push(hit(n, b));
+            }
+            let (kept, t, count) = c.finish();
+            let want: Vec<_> = all.iter().take(limit.unwrap_or(usize::MAX)).map(|h| &h.path).collect();
+            let got: Vec<_> = kept.iter().map(|h| &h.path).collect();
+            assert_eq!(got, want, "limit {limit:?}");
+            assert_eq!((t, count), (total, sizes.len()), "limit {limit:?}");
+        }
     }
 }
