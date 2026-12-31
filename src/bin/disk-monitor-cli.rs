@@ -131,6 +131,21 @@ fn main() {
 
     let json = has_flag(&args, "--json") || has_flag(&args, "-j");
 
+    // Commands that can change config.toml hold the config lock until the process exits,
+    // so they never write over a change the running app makes at the same time.
+    let _config_lock = matches!(subcmd, "config" | "notes")
+        .then(|| disk_monitor::config::lock_config_file(&config_path()));
+    // A config.toml that does not parse would load as an empty config, and the next save
+    // would replace the file with it. Stop instead. `init` and `reset` can still replace it,
+    // and `show` and `status` only read it.
+    let replaces_file = subcmd == "config"
+        && matches!(args.get(1).map(String::as_str), Some("init" | "reset" | "show" | "status" | "--help" | "-h"));
+    if matches!(subcmd, "config" | "notes") && !replaces_file {
+        if let Err(err) = AppConfig::try_load_existing_from(&config_path()) {
+            die(&format!("config.toml has an error; fix it first: {err}"));
+        }
+    }
+
     match subcmd {
         "scan" => {
             let alerts_only = has_flag(&args, "--alerts-only");

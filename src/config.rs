@@ -574,6 +574,24 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
     ]
 }
 
+/// Hold an exclusive lock on `<config>.lock` while it lives. Take it around every
+/// load-change-save of the config, so the app and the CLI never write over each other.
+/// The lock is on a sidecar file because a save replaces `config.toml` itself.
+/// Returns `None` if the lock file cannot be opened; the caller then works unlocked.
+pub fn lock_config_file(path: &Path) -> Option<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("toml.lock"))
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 pub fn config_path() -> PathBuf {
     if let Some(proj) = ProjectDirs::from("com", "solutionscay", "disk-monitor") {
         proj.config_dir().join("config.toml")
