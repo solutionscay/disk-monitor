@@ -972,8 +972,6 @@ impl DiskMonitorView {
                 };
                 let subject = NoteSubject::target(&target.id);
                 let note_count = config.notes_for(&subject).len();
-                // Every row opens: notes can be added to any target.
-                let can_open = true;
                 let name_color = if target.enabled { TEXT } else { TEXT_DIM };
 
                 v_flex()
@@ -984,34 +982,32 @@ impl DiskMonitorView {
                     .border_b_1()
                     .border_color(c(RULE))
                     .when(expanded, |d| d.bg(row_sel()))
-                    .when(can_open && !expanded, |d| d.hover(|s| s.bg(hover())))
+                    // Every row opens: notes can be added to any target.
+                    .when(!expanded, |d| d.hover(|s| s.bg(hover())))
                     .child(
                         // Only the header opens and closes the row, so clicks in the open
                         // part (notes, buttons) never close it.
                         h_flex()
                             .id(SharedString::from(format!("target-head-{}", target.id)))
-                            .when(can_open, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.expanded_targets.remove(&target_id) {
-                                        this.expanded_targets.insert(target_id.clone());
-                                    }
-                                    cx.notify();
-                                }))
-                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_targets.remove(&target_id) {
+                                    this.expanded_targets.insert(target_id.clone());
+                                }
+                                cx.notify();
+                            }))
                             .items_center()
                             .gap(px(GAP_LG))
                             .child(
-                                div().w(px(CHEVRON_W)).flex_none().when(can_open, |d| {
-                                    d.child(
-                                        Icon::new(if expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .xsmall()
-                                        .text_color(c(TEXT_3)),
-                                    )
-                                }),
+                                div().w(px(CHEVRON_W)).flex_none().child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .xsmall()
+                                    .text_color(c(TEXT_3)),
+                                ),
                             )
                             .child(square(target.severity))
                             .child(

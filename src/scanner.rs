@@ -337,12 +337,8 @@ pub fn load_latest_snapshot() -> Result<ScanSnapshot, String> {
     serde_json::from_str(&raw).map_err(|e| format!("parse cached snapshot: {e}"))
 }
 
-/// Run a full read-only scan of mounted disks and enabled watch targets (keeps top 5 hits/target).
-pub fn run_scan(config: &AppConfig) -> ScanSnapshot {
-    run_scan_with_options(config, ScanOptions::default())
-}
-
-/// Run a full read-only scan with configurable hit limits.
+/// Run a full read-only scan of mounted disks and enabled watch targets, with
+/// configurable hit limits.
 pub fn run_scan_with_options(config: &AppConfig, options: ScanOptions) -> ScanSnapshot {
     let start = Instant::now();
     let disks = scan_disks(config);
@@ -574,11 +570,6 @@ fn resolve_project_roots(config: &AppConfig) -> (Vec<PathBuf>, Vec<ScanIssue>) {
         }
     }
     (roots, issues)
-}
-
-pub fn scan_targets_with_options(config: &AppConfig, options: ScanOptions) -> Vec<TargetReport> {
-    let (roots, _) = resolve_project_roots(config);
-    scan_targets_in_roots(config, &roots, options)
 }
 
 fn scan_targets_in_roots(
@@ -907,13 +898,8 @@ fn discover_patterns(
     results
 }
 
-/// Recursively sum file sizes and find the newest modification time inside `path`
-/// without following symlinks.
-pub fn dir_size_and_mtime(path: &Path) -> (u64, Option<DateTime<Local>>) {
-    measure_dir(path, &mut IssueLog::default())
-}
-
-/// [`dir_size_and_mtime`] that records every entry it cannot read in `issues`.
+/// Recursively sum file sizes and find the newest modification time inside `path`,
+/// without following symlinks. Records every entry it cannot read in `issues`.
 fn measure_dir(path: &Path, issues: &mut IssueLog) -> (u64, Option<DateTime<Local>>) {
     if path.is_file() {
         return match fs::symlink_metadata(path) {
@@ -1037,7 +1023,7 @@ mod tests {
         drop(f);
         fs::write(base.join("real.bin"), vec![1u8; 64 * 1024]).unwrap();
 
-        let (bytes, _) = dir_size_and_mtime(&base);
+        let (bytes, _) = measure_dir(&base, &mut IssueLog::default());
         let _ = fs::remove_dir_all(&base);
         assert!(bytes >= 64 * 1024, "real data counted: {bytes}");
         assert!(bytes < 16 * 1024 * 1024, "sparse file counted at apparent size: {bytes}");
@@ -1217,7 +1203,7 @@ mod tests {
         };
         let mut config = AppConfig::default();
         config.targets = vec![target("t", true, 1.0), target("off", false, 1.0)];
-        let mut snap = run_scan(&config);
+        let mut snap = run_scan_with_options(&config, ScanOptions::default());
         let bytes = snap.targets.iter().find(|t| t.id == "t").unwrap().total_bytes;
         assert!(bytes > 0);
 
@@ -1273,7 +1259,7 @@ mod tests {
                 paths: vec![dir.display().to_string(), DOCKER_ROOT.into()],
             },
         }];
-        let mut snap = run_scan(&config);
+        let mut snap = run_scan_with_options(&config, ScanOptions::default());
         let local = |s: &ScanSnapshot| {
             s.targets[0].top_hits.iter().filter(|h| h.source.is_none()).map(|h| h.bytes).sum::<u64>()
         };
