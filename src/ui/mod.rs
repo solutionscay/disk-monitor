@@ -11,7 +11,9 @@ use disk_monitor::scanner::{
 };
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, TitleBar,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::{Dialog, DialogFooter},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
@@ -21,11 +23,14 @@ use gpui_kit::component::{
     v_flex, window_border,
 };
 use gpui_kit::{
+    Focusable as _,
     AnyElement, App, Context, Div, Entity, FontWeight, IntoElement, Render, SharedString, Window,
     div, prelude::*, px, relative,
 };
 use harbor::*;
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -205,6 +210,8 @@ struct NoteForm {
     kind: NoteKind,
     pinned: bool,
     error: Option<String>,
+    /// The dialog asks "Delete this note?" in place of its normal buttons.
+    confirm_delete: bool,
 }
 
 pub struct DiskMonitorView {
@@ -252,7 +259,7 @@ impl DiskMonitorView {
             };
         }
 
-        let mut view = Self {
+        let view = Self {
             shared,
             tab: initial.tab.unwrap_or(ActiveTab::Overview),
             expanded_targets,
@@ -281,12 +288,17 @@ impl DiskMonitorView {
                     )
                 });
             }
-            view.note_form = Some(NoteForm {
-                subject,
-                editing: None,
-                kind: NoteKind::Procedure,
-                pinned: false,
-                error: None,
+            cx.defer_in(window, move |this, window, cx| {
+                let title = this.note_title_input.read(cx).value().to_string();
+                let body = this.note_body_input.read(cx).value().to_string();
+                this.open_note_form(subject, None, window, cx);
+                this.note_title_input
+                    .update(cx, |inp, cx| inp.set_value(title, window, cx));
+                this.note_body_input
+                    .update(cx, |inp, cx| inp.set_value(body, window, cx));
+                if let Some(form) = this.note_form.as_mut() {
+                    form.kind = NoteKind::Procedure;
+                }
             });
         }
         view
@@ -304,6 +316,7 @@ impl DiskMonitorView {
         cx.notify();
     }
 
+    /// Open the note dialog: edit `note`, or add a new note to `subject` when it is `None`.
     fn open_note_form(
         &mut self,
         subject: NoteSubject,
@@ -325,10 +338,210 @@ impl DiskMonitorView {
             pinned: note.as_ref().is_some_and(|n| n.pinned),
             editing: note.map(|n| n.id),
             error: None,
+            confirm_delete: false,
+        });
+
+        // The builder runs again on each render of the dialog layer; it reads the form
+        // from this view, so the dialog always shows the current state.
+        let view = cx.entity().downgrade();
+        let title_input = self.note_title_input.clone();
+        let focus_once = Rc::new(Cell::new(true));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_once.replace(false) {
+                title_input.focus_handle(cx).focus(window, cx);
+            }
+            match view.upgrade() {
+                Some(view) => view.update(cx, |this, cx| this.note_dialog(dialog, window, cx)),
+                None => dialog,
+            }
         });
         cx.notify();
     }
 
+    fn note_dialog(&mut self, dialog: Dialog, _window: &mut Window, cx: &mut Context<Self>) -> Dialog {
+        let Some(form) = self.note_form.as_ref() else {
+            return dialog;
+        };
+        let editing = form.editing.is_some();
+        let confirm_delete = form.confirm_delete;
+        let view = cx.entity().downgrade();
+        let ok_view = view.clone();
+        let cancel_view = view.clone();
+
+        let footer = if confirm_delete {
+            DialogFooter::new()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(TEXT_MD))
+                        .text_color(c(TEXT_2))
+                        .child("Delete this note?"),
+                )
+                .child(
+                    Button::new("note-keep")
+                        .small()
+                        .ghost()
+                        .label("Keep")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_confirm_delete(false, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("note-delete-confirm")
+                        .small()
+                        .danger()
+                        .label("Delete")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.delete_note_form(window, cx);
+                        })),
+                )
+        } else {
+            DialogFooter::new()
+                .when(editing, |f| {
+                    f.child(
+                        Button::new("note-delete")
+                            .small()
+                            .ghost()
+                            .label("Delete")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_confirm_delete(true, window, cx);
+                            })),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    Button::new("note-cancel")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_note_form(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("note-save")
+                        .small()
+                        .primary()
+                        .label(if editing { "Save" } else { "Add" })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_note_form(window, cx);
+                        })),
+                )
+        };
+
+        dialog
+            .title(if editing { "Edit note" } else { "Add note" })
+            .w(px(480.0))
+            // Enter (and Ctrl+Enter in the text) saves, or deletes while the delete
+            // question shows. The handlers close the dialog themselves.
+            .on_ok(move |_, window, cx| {
+                if let Some(view) = ok_view.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this.note_form.as_ref().is_some_and(|f| f.confirm_delete) {
+                            this.delete_note_form(window, cx);
+                        } else {
+                            this.save_note_form(window, cx);
+                        }
+                    });
+                }
+                false
+            })
+            // Esc backs out of the delete question first, then closes.
+            .on_cancel(move |_, window, cx| {
+                let Some(view) = cancel_view.upgrade() else {
+                    return true;
+                };
+                view.update(cx, |this, cx| {
+                    if this.note_form.as_ref().is_some_and(|f| f.confirm_delete) {
+                        this.set_confirm_delete(false, window, cx);
+                        false
+                    } else {
+                        this.note_form = None;
+                        cx.notify();
+                        true
+                    }
+                })
+            })
+            .on_close(move |_, _, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.note_form = None;
+                        cx.notify();
+                    });
+                }
+            })
+            .child(self.note_dialog_body(cx))
+            .footer(footer)
+    }
+
+    fn note_dialog_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(form) = self.note_form.as_ref() else {
+            return div().into_any_element();
+        };
+        v_flex()
+            .gap(px(GAP_LG))
+            // Ctrl+Enter in the text area saves, like Enter in the title.
+            .on_action(|action: &gpui_kit::component::input::Enter, window, cx| {
+                if action.secondary {
+                    window.dispatch_action(
+                        Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
+                        cx,
+                    );
+                } else {
+                    cx.propagate();
+                }
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(GAP_XS))
+                    .flex_wrap()
+                    .children(NoteKind::ALL.into_iter().map(|kind| {
+                        Button::new(SharedString::from(format!("note-kind-{}", kind.as_str())))
+                            .small()
+                            .ghost()
+                            .selected(form.kind == kind)
+                            .label(kind.as_str())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(f) = this.note_form.as_mut() {
+                                    f.kind = kind;
+                                }
+                                cx.notify();
+                                window.refresh();
+                            }))
+                    }))
+                    .child(div().flex_1())
+                    .child(
+                        Switch::new("note-pinned")
+                            .small()
+                            .checked(form.pinned)
+                            .label("Pinned")
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                if let Some(f) = this.note_form.as_mut() {
+                                    f.pinned = *checked;
+                                }
+                                cx.notify();
+                                window.refresh();
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.note_title_input).small())
+            .child(Textarea::new(&self.note_body_input).h(px(120.0)))
+            .when_some(form.error.clone(), |d, err| {
+                d.child(div().text_size(px(TEXT_SM)).text_color(c(ERROR_TEXT)).child(err))
+            })
+            .into_any_element()
+    }
+
+    fn set_confirm_delete(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = self.note_form.as_mut() {
+            form.confirm_delete = on;
+        }
+        cx.notify();
+        window.refresh();
+    }
+
+    /// Save the dialog's note through the config lock, then close the dialog.
     fn save_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.note_form.as_ref() else {
             return;
@@ -340,6 +553,7 @@ impl DiskMonitorView {
                 form.error = Some("Enter a title.".into());
             }
             cx.notify();
+            window.refresh();
             return;
         }
         let (subject, editing, kind, pinned) =
@@ -361,16 +575,22 @@ impl DiskMonitorView {
         self.close_note_form(window, cx);
     }
 
+    fn delete_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.note_form.as_ref().and_then(|f| f.editing.clone()) {
+            self.mutate_config(cx, false, move |cfg| {
+                cfg.remove_note(&id);
+            });
+        }
+        self.close_note_form(window, cx);
+    }
+
     fn close_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.note_form = None;
-        self.note_title_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.note_body_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        window.close_dialog(cx);
         cx.notify();
     }
 
-    /// Notes on one disk or target, with edit/remove buttons and the add/edit form.
+    /// Notes on one disk or target. Edit and Add note open the note dialog.
     fn render_notes_panel(
         &self,
         subject: &NoteSubject,
@@ -382,19 +602,13 @@ impl DiskMonitorView {
             NoteSubject::Disk(m) => format!("disk-{m}"),
             NoteSubject::Target(id) => format!("target-{id}"),
         };
-        let form_here = self
-            .note_form
-            .as_ref()
-            .filter(|f| &f.subject == subject);
-        let editing_id = form_here.and_then(|f| f.editing.clone());
-
-        let mut panel = v_flex().pt(px(6.0)).gap(px(6.0)).child(
+        let mut panel = v_flex().pt(px(GAP_SM)).gap(px(GAP_SM)).child(
             h_flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(TEXT_SM))
                         .text_color(c(TEXT_3))
                         .child(match notes.len() {
                             0 => "No notes".to_string(),
@@ -402,29 +616,21 @@ impl DiskMonitorView {
                             n => format!("{n} notes"),
                         }),
                 )
-                .when(form_here.is_none(), |d| {
+                .child({
                     let subject = subject.clone();
-                    d.child(
-                        Button::new(SharedString::from(format!("add-note-{key}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .label("Add note")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_note_form(subject.clone(), None, window, cx);
-                            })),
-                    )
+                    Button::new(SharedString::from(format!("add-note-{key}")))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .label("Add note")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_note_form(subject.clone(), None, window, cx);
+                        }))
                 }),
         );
 
         for note in notes {
-            if editing_id.as_deref() == Some(note.id.as_str()) {
-                continue;
-            }
             panel = panel.child(self.render_note(&note, cx));
-        }
-        if let Some(form) = form_here {
-            panel = panel.child(self.render_note_form(form, &key, cx));
         }
         panel.into_any_element()
     }
@@ -438,21 +644,21 @@ impl DiskMonitorView {
             byline.push_str(&note.author);
         }
         v_flex()
-            .gap(px(2.0))
-            .pl(px(10.0))
-            .py(px(4.0))
+            .gap(px(GAP_2XS))
+            .pl(px(GAP_LG))
+            .py(px(GAP_XS))
             .border_l_2()
             .border_color(c(note_tint(note.kind)))
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(GAP_MD))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.0))
+                            .text_size(px(TEXT_MD))
                             .text_color(c(TEXT))
                             .child(if note.pinned {
                                 format!("{}  · pinned", note.title)
@@ -462,7 +668,7 @@ impl DiskMonitorView {
                     )
                     .child(
                         Button::new(SharedString::from(format!("edit-note-{id}")))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("Edit")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -474,100 +680,20 @@ impl DiskMonitorView {
                                 );
                             })),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!("rm-note-{id}")))
-                            .xsmall()
-                            .ghost()
-                            .label("Remove")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let id = id.clone();
-                                this.mutate_config(cx, false, move |cfg| {
-                                    cfg.remove_note(&id);
-                                });
-                            })),
-                    ),
+                    ,
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(TEXT_XS))
                     .text_color(c(note_tint(note.kind)))
                     .child(byline),
             )
             .children(note.body.lines().map(|line| {
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_SM))
                     .text_color(c(TEXT_2))
                     .child(line.to_string())
             }))
-            .into_any_element()
-    }
-
-    fn render_note_form(&self, form: &NoteForm, key: &str, cx: &mut Context<Self>) -> AnyElement {
-        let pinned = form.pinned;
-        v_flex()
-            .gap(px(6.0))
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .bg(c(BG_RAISED))
-            .child(
-                h_flex()
-                    .gap(px(4.0))
-                    .flex_wrap()
-                    .children(NoteKind::ALL.into_iter().map(|kind| {
-                        Button::new(SharedString::from(format!("kind-{key}-{}", kind.as_str())))
-                            .xsmall()
-                            .ghost()
-                            .selected(form.kind == kind)
-                            .label(kind.as_str())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(f) = this.note_form.as_mut() {
-                                    f.kind = kind;
-                                }
-                                cx.notify();
-                            }))
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        Switch::new(SharedString::from(format!("pin-{key}")))
-                            .xsmall()
-                            .checked(pinned)
-                            .label("Pinned")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Some(f) = this.note_form.as_mut() {
-                                    f.pinned = *checked;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(Input::new(&self.note_title_input).small())
-            .child(Textarea::new(&self.note_body_input).h(px(72.0)))
-            .when_some(form.error.clone(), |d, err| {
-                d.child(div().text_size(px(12.0)).text_color(c(ERROR_TEXT)).child(err))
-            })
-            .child(
-                h_flex()
-                    .gap(px(6.0))
-                    .justify_end()
-                    .child(
-                        Button::new(SharedString::from(format!("cancel-note-{key}")))
-                            .xsmall()
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_note_form(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("save-note-{key}")))
-                            .xsmall()
-                            .primary()
-                            .label(if form.editing.is_some() { "Save" } else { "Add" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_note_form(window, cx);
-                            })),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -609,14 +735,14 @@ impl DiskMonitorView {
             let settings = config.disk_settings(&disk.mount_point);
             row = row.child(
                 v_flex()
-                    .px(px(16.0))
-                    .pl(px(38.0))
-                    .pb(px(12.0))
-                    .gap(px(6.0))
+                    .pl(px(PAD_X + INDENT_MARK))
+                    .pr(px(PAD_X))
+                    .pb(px(GAP_LG))
+                    .gap(px(GAP_SM))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(GAP_LG))
                             .child(
                                 Switch::new(SharedString::from(format!(
                                     "watch-disk-{}",
@@ -773,14 +899,14 @@ impl DiskMonitorView {
                     .flex_1()
                     .items_center()
                     .justify_between()
-                    .pr(px(8.0))
+                    .pr(px(GAP_MD))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(GAP_LG))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(TEXT_MD))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(c(TEXT))
                                     .child("Disk Monitor"),
@@ -788,11 +914,11 @@ impl DiskMonitorView {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(GAP_SM))
                                     .child(div().size(px(6.0)).rounded_full().bg(c(dot)))
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(px(TEXT_SM))
                                             .text_color(c(TEXT_3))
                                             .child(status),
                                     ),
@@ -800,7 +926,7 @@ impl DiskMonitorView {
                     )
                     .child(
                         Button::new("scan-now-btn")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .loading(scanning)
                             .label(if scanning { "Scanning" } else { "Scan now" })
@@ -822,16 +948,16 @@ impl DiskMonitorView {
             let on = tab == now;
             div()
                 .id(SharedString::from(format!("nav-{}", tab.name())))
-                .h(px(40.0))
+                .h(px(ROW_H))
                 .flex_none()
                 .relative()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .px(px(16.0))
+                .gap(px(GAP_MD))
+                .px(px(PAD_X))
                 .border_b_1()
                 .border_color(c(RULE))
-                .text_size(px(13.0))
+                .text_size(px(TEXT_MD))
                 .text_color(c(if on { TEXT } else { TEXT_2 }))
                 .cursor_pointer()
                 .when(on, |d| {
@@ -850,7 +976,7 @@ impl DiskMonitorView {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(12.0))
+                        .text_size(px(TEXT_SM))
                         .text_color(c(TEXT_3))
                         .child(count),
                 )
@@ -966,28 +1092,30 @@ impl DiskMonitorView {
 
                 v_flex()
                     .id(SharedString::from(format!("target-row-{}", target.id)))
-                    .gap(px(6.0))
-                    .px(px(16.0))
-                    .py(px(10.0))
+                    .gap(px(GAP_SM))
+                    .px(px(PAD_X))
+                    .py(px(ROW_PAD_Y))
                     .border_b_1()
                     .border_color(c(RULE))
                     .when(expanded, |d| d.bg(row_sel()))
-                    .when(can_open, |d| {
-                        d.cursor_pointer()
-                            .when(!expanded, |d| d.hover(|s| s.bg(hover())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.expanded_targets.remove(&target_id) {
-                                    this.expanded_targets.insert(target_id.clone());
-                                }
-                                cx.notify();
-                            }))
-                    })
+                    .when(can_open && !expanded, |d| d.hover(|s| s.bg(hover())))
                     .child(
+                        // Only the header opens and closes the row, so clicks in the open
+                        // part (notes, buttons) never close it.
                         h_flex()
+                            .id(SharedString::from(format!("target-head-{}", target.id)))
+                            .when(can_open, |d| {
+                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_targets.remove(&target_id) {
+                                        this.expanded_targets.insert(target_id.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                            })
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(GAP_LG))
                             .child(
-                                div().w(px(12.0)).flex_none().when(can_open, |d| {
+                                div().w(px(CHEVRON_W)).flex_none().when(can_open, |d| {
                                     d.child(
                                         Icon::new(if expanded {
                                             IconName::ChevronDown
@@ -1003,7 +1131,7 @@ impl DiskMonitorView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(13.0))
+                                    .text_size(px(TEXT_MD))
                                     .text_color(c(name_color))
                                     .child(target.name.clone()),
                             )
@@ -1012,19 +1140,19 @@ impl DiskMonitorView {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_SM))
                                     .text_color(c(TEXT_3))
                                     .child(target.category.clone()),
                             )
                             .when_some(state_words(target.severity), |d, (w, tint)| {
-                                d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
+                                d.child(div().text_size(px(TEXT_SM)).text_color(c(tint)).child(w))
                             })
                             .when(note_count > 0, |d| d.child(note_badge(note_count)))
                             .when(target.enabled && target.unreadable_count > 0, |d| {
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .text_size(px(12.0))
+                                        .text_size(px(TEXT_SM))
                                         .text_color(c(WAITING_TEXT))
                                         .child(format!("{} unreadable", target.unreadable_count)),
                                 )
@@ -1032,7 +1160,7 @@ impl DiskMonitorView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_SM))
                                     .text_color(c(TEXT_DIM))
                                     .child(matches(target.match_count)),
                             )
@@ -1040,22 +1168,22 @@ impl DiskMonitorView {
                                 size_of(target.total_bytes, target.threshold_gb).into_any_element()
                             } else {
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_SM))
                                     .text_color(c(TEXT_DIM))
                                     .child("Paused")
                                     .into_any_element()
                             }),
                     )
-                    .when(target.enabled, |d| d.child(div().pl(px(40.0)).child(bar(pct, target.severity))))
+                    .when(target.enabled, |d| d.child(div().pl(px(INDENT_CHEVRON)).child(bar(pct, target.severity))))
                     .when(expanded, |d| {
                         d.child(
                             v_flex()
-                                .pl(px(40.0))
-                                .pt(px(4.0))
+                                .pl(px(INDENT_CHEVRON))
+                                .pt(px(GAP_XS))
                                 .child(
                                     div()
-                                        .pb(px(4.0))
-                                        .text_size(px(12.0))
+                                        .pb(px(GAP_XS))
+                                        .text_size(px(TEXT_SM))
                                         .text_color(c(TEXT_3))
                                         .child(target.description.clone()),
                                 )
@@ -1063,9 +1191,9 @@ impl DiskMonitorView {
                                     h_flex()
                                         .h(px(24.0))
                                         .items_center()
-                                        .gap(px(12.0))
+                                        .gap(px(GAP_LG))
                                         .font_family(MONO)
-                                        .text_size(px(12.0))
+                                        .text_size(px(TEXT_SM))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -1120,14 +1248,14 @@ impl DiskMonitorView {
                 "Alert history",
                 h_flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(GAP_LG))
                     .child(meta(match active {
                         0 => "None active now".to_string(),
                         1 => "1 active now".to_string(),
                         n => format!("{n} active now"),
                     }))
                     .child(Button::new("clear-alerts-btn")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .label("Clear log")
                     .disabled(!has_events)
@@ -1153,43 +1281,43 @@ impl DiskMonitorView {
                 v_flex()
                     .children(events.into_iter().map(|ev| {
                         v_flex()
-                            .gap(px(4.0))
-                            .px(px(16.0))
-                            .py(px(10.0))
+                            .gap(px(GAP_XS))
+                            .px(px(PAD_X))
+                            .py(px(ROW_PAD_Y))
                             .border_b_1()
                             .border_color(c(RULE))
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(px(GAP_LG))
                                     .child(square(ev.severity))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(13.0))
+                                            .text_size(px(TEXT_MD))
                                             .text_color(c(TEXT))
                                             .child(ev.title),
                                     )
                                     .when_some(state_words(ev.severity), |d, (w, tint)| {
                                         d.child(
-                                            div().text_size(px(12.0)).text_color(c(tint)).child(w),
+                                            div().text_size(px(TEXT_SM)).text_color(c(tint)).child(w),
                                         )
                                     })
                                     .child(
                                         div()
                                             .flex_none()
                                             .font_family(MONO)
-                                            .text_size(px(12.0))
+                                            .text_size(px(TEXT_SM))
                                             .text_color(c(TEXT_3))
                                             .child(alert_time(ev.timestamp)),
                                     ),
                             )
                             .child(
                                 div()
-                                    .pl(px(18.0))
-                                    .text_size(px(12.0))
+                                    .pl(px(INDENT_MARK))
+                                    .text_size(px(TEXT_SM))
                                     .text_color(c(TEXT_3))
                                     .child(if ev.notified {
                                         ev.detail
@@ -1326,13 +1454,13 @@ impl DiskMonitorView {
                             .min_w_0()
                             .truncate()
                             .font_family(MONO)
-                            .text_size(px(12.0))
+                            .text_size(px(TEXT_SM))
                             .text_color(c(TEXT_2))
                             .child(root.clone()),
                     )
                     .child(
                         Button::new(SharedString::from(format!("rm-root-{idx}")))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("Remove")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1345,13 +1473,8 @@ impl DiskMonitorView {
                     )
             }))
             .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(c(RULE))
+                row()
+                    .gap(px(GAP_MD))
                     .child(div().flex_1().child(Input::new(&self.root_input).small().cleanable(true)))
                     .child(
                         Button::new("add-root-btn")
@@ -1366,7 +1489,7 @@ impl DiskMonitorView {
             .child(band_with(
                 "Watch targets",
                 Button::new("reset-targets-btn")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .label("Reset preloaded")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1397,11 +1520,11 @@ impl DiskMonitorView {
                             .flex_1()
                             .min_w_0()
                             .items_baseline()
-                            .gap(px(8.0))
+                            .gap(px(GAP_MD))
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(13.0))
+                                    .text_size(px(TEXT_MD))
                                     .text_color(c(if enabled { TEXT } else { TEXT_DIM }))
                                     .child(target.name.clone()),
                             )
@@ -1409,7 +1532,7 @@ impl DiskMonitorView {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_SM))
                                     .text_color(c(TEXT_3))
                                     .child(target.category.clone()),
                             ),
@@ -1436,7 +1559,7 @@ impl DiskMonitorView {
                     .child(div().w(px(24.0)).flex_none().when(!target.builtin, |d| {
                         d.child(
                             Button::new(SharedString::from(format!("rm-target-{idx}")))
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .icon(IconName::Close)
                                 .tooltip("Remove target")
@@ -1453,9 +1576,9 @@ impl DiskMonitorView {
             .child(band("Add a target"))
             .child(
                 v_flex()
-                    .gap(px(8.0))
-                    .px(px(16.0))
-                    .py(px(12.0))
+                    .gap(px(GAP_MD))
+                    .px(px(PAD_X))
+                    .py(px(ROW_PAD_Y))
                     .border_b_1()
                     .border_color(c(RULE))
                     .child(
@@ -1486,7 +1609,7 @@ impl DiskMonitorView {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(GAP_MD))
                                     .child(label_cell("Limit"))
                                     .child(stepper(
                                         format!("{:.1} GB", self.new_target_threshold_gb),
@@ -1515,15 +1638,15 @@ impl DiskMonitorView {
                             ),
                     )
                     .when_some(self.form_feedback.clone(), |el, msg| {
-                        el.child(div().text_size(px(12.0)).text_color(c(WAITING_TEXT)).child(msg))
+                        el.child(div().text_size(px(TEXT_SM)).text_color(c(WAITING_TEXT)).child(msg))
                     }),
             )
             .child(
                 h_flex()
-                    .gap(px(8.0))
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .text_size(px(12.0))
+                    .gap(px(GAP_MD))
+                    .px(px(PAD_X))
+                    .py(px(ROW_PAD_Y))
+                    .text_size(px(TEXT_SM))
                     .text_color(c(TEXT_3))
                     .child("Config file")
                     .child(div().min_w_0().truncate().font_family(MONO).child(cfg_file)),
@@ -1627,12 +1750,12 @@ impl Render for DiskMonitorView {
                         .flex_none()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.0))
-                        .px(px(16.0))
+                        .gap(px(GAP_LG))
+                        .px(px(PAD_X))
                         .bg(c(BG_DEEP))
                         .border_t_1()
                         .border_color(c(RULE))
-                        .text_size(px(12.0))
+                        .text_size(px(TEXT_SM))
                         .text_color(c(TEXT_3))
                         .child(
                             div()
@@ -1671,9 +1794,9 @@ fn render_unreadable(count: usize, issues: &[ScanIssue]) -> AnyElement {
         }
     }
     v_flex()
-        .pt(px(6.0))
-        .gap(px(2.0))
-        .text_size(px(12.0))
+        .pt(px(GAP_SM))
+        .gap(px(GAP_2XS))
+        .text_size(px(TEXT_SM))
         .child(div().text_color(c(WAITING_TEXT)).child(format!(
             "{count} path{} could not be read. Their sizes are not counted.",
             if count == 1 { "" } else { "s" }
@@ -1695,12 +1818,12 @@ fn render_unreadable(count: usize, issues: &[ScanIssue]) -> AnyElement {
 /// Overview notice: unreadable project roots and the distinct fix-it hints.
 fn render_access_notice(snap: &ScanSnapshot) -> AnyElement {
     v_flex()
-        .px(px(16.0))
-        .py(px(10.0))
-        .gap(px(4.0))
+        .px(px(PAD_X))
+        .py(px(ROW_PAD_Y))
+        .gap(px(GAP_XS))
         .border_b_1()
         .border_color(c(RULE))
-        .text_size(px(12.0))
+        .text_size(px(TEXT_SM))
         .child(
             div()
                 .text_color(c(WAITING_TEXT))
@@ -1735,18 +1858,18 @@ impl ActiveTab {
 /// `.set-band`: a 40px head over a group of rows, in small semibold words.
 fn band(words: &'static str) -> Div {
     h_flex()
-        .h(px(40.0))
+        .h(px(ROW_H))
         .flex_none()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .px(px(16.0))
+        .gap(px(GAP_LG))
+        .px(px(PAD_X))
         .bg(c(HEAD))
         .border_b_1()
         .border_color(c(RULE))
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(TEXT_XS))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c(TEXT_3))
                 .child(words),
@@ -1761,7 +1884,7 @@ fn meta(words: impl Into<SharedString>) -> AnyElement {
     div()
         .min_w_0()
         .truncate()
-        .text_size(px(12.0))
+        .text_size(px(TEXT_SM))
         .text_color(c(TEXT_3))
         .child(words.into())
         .into_any_element()
@@ -1770,10 +1893,10 @@ fn meta(words: impl Into<SharedString>) -> AnyElement {
 /// A 40px row of cells on a rule.
 fn row() -> Div {
     h_flex()
-        .min_h(px(40.0))
+        .min_h(px(ROW_H))
         .items_center()
-        .gap(px(12.0))
-        .px(px(16.0))
+        .gap(px(GAP_LG))
+        .px(px(PAD_X))
         .border_b_1()
         .border_color(c(RULE))
 }
@@ -1782,14 +1905,14 @@ fn label_cell(words: &'static str) -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .text_size(px(13.0))
+        .text_size(px(TEXT_MD))
         .text_color(c(TEXT_2))
         .child(words)
 }
 
 /// The square of a thing's state.
 fn square(sev: Severity) -> Div {
-    div().size(px(8.0)).flex_none().rounded(px(2.0)).bg(c(mark(sev)))
+    div().size(px(MARK)).flex_none().rounded(px(2.0)).bg(c(mark(sev)))
 }
 
 /// A 3px usage bar; `fraction` is 0..1.
@@ -1812,9 +1935,9 @@ fn bar(fraction: f32, sev: Severity) -> Div {
 fn size_of(bytes: u64, limit_gb: f64) -> Div {
     h_flex()
         .flex_none()
-        .gap(px(4.0))
+        .gap(px(GAP_XS))
         .font_family(MONO)
-        .text_size(px(12.0))
+        .text_size(px(TEXT_SM))
         .child(div().text_color(c(TEXT)).child(format_bytes(bytes)))
         .child(div().text_color(c(TEXT_DIM)).child(format!("/ {limit_gb:.0} GB")))
 }
@@ -1822,11 +1945,11 @@ fn size_of(bytes: u64, limit_gb: f64) -> Div {
 fn empty(title: &'static str, detail: &'static str) -> AnyElement {
     v_flex()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(GAP_XS))
         .px(px(24.0))
         .py(px(40.0))
-        .child(div().text_size(px(13.0)).text_color(c(TEXT_2)).child(title))
-        .child(div().text_size(px(12.0)).text_color(c(TEXT_3)).child(detail))
+        .child(div().text_size(px(TEXT_MD)).text_color(c(TEXT_2)).child(title))
+        .child(div().text_size(px(TEXT_SM)).text_color(c(TEXT_3)).child(detail))
         .into_any_element()
 }
 
@@ -1852,7 +1975,7 @@ fn note_tint(kind: NoteKind) -> u32 {
 fn note_badge(count: usize) -> Div {
     div()
         .flex_none()
-        .text_size(px(12.0))
+        .text_size(px(TEXT_SM))
         .text_color(c(TEXT_3))
         .child(if count == 1 {
             "1 note".to_string()
@@ -1870,19 +1993,19 @@ fn render_disk_summary(disk: &DiskReport, note_count: usize, reason: Option<Stri
     };
 
     v_flex()
-        .gap(px(8.0))
-        .px(px(16.0))
-        .py(px(12.0))
+        .gap(px(GAP_MD))
+        .px(px(PAD_X))
+        .py(px(ROW_PAD_Y))
         .child(
             h_flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(GAP_LG))
                 .child(square(disk.severity))
                 .child(
                     div()
                         .flex_none()
                         .font_family(MONO)
-                        .text_size(px(13.0))
+                        .text_size(px(TEXT_MD))
                         .text_color(c(TEXT))
                         .child(disk.mount_point.clone()),
                 )
@@ -1891,22 +2014,22 @@ fn render_disk_summary(disk: &DiskReport, note_count: usize, reason: Option<Stri
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.0))
+                        .text_size(px(TEXT_SM))
                         .text_color(c(TEXT_3))
                         .child(detail),
                 )
                 .when_some(state_words(disk.severity), |d, (w, tint)| {
-                    d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
+                    d.child(div().text_size(px(TEXT_SM)).text_color(c(tint)).child(w))
                 })
                 .when(!disk.watched, |d| {
-                    d.child(div().text_size(px(12.0)).text_color(c(TEXT_DIM)).child("Not watched"))
+                    d.child(div().text_size(px(TEXT_SM)).text_color(c(TEXT_DIM)).child("Not watched"))
                 })
                 .when(note_count > 0, |d| d.child(note_badge(note_count)))
                 .child(
                     div()
                         .flex_none()
                         .font_family(MONO)
-                        .text_size(px(12.0))
+                        .text_size(px(TEXT_SM))
                         .text_color(c(TEXT_3))
                         .child(format!(
                             "{} free of {}",
@@ -1920,17 +2043,17 @@ fn render_disk_summary(disk: &DiskReport, note_count: usize, reason: Option<Stri
                         .w(px(52.0))
                         .text_right()
                         .font_family(MONO)
-                        .text_size(px(13.0))
+                        .text_size(px(TEXT_MD))
                         .text_color(c(TEXT))
                         .child(format!("{:.1}%", disk.used_percent)),
                 ),
         )
-        .child(div().pl(px(18.0)).child(bar(disk.used_percent as f32 / 100.0, disk.severity)))
+        .child(div().pl(px(INDENT_MARK)).child(bar(disk.used_percent as f32 / 100.0, disk.severity)))
         .when_some(reason, |d, reason| {
             d.child(
                 div()
-                    .pl(px(18.0))
-                    .text_size(px(12.0))
+                    .pl(px(INDENT_MARK))
+                    .text_size(px(TEXT_SM))
                     .text_color(c(TEXT_3))
                     .child(format!("Watch off: {reason}")),
             )
@@ -1947,7 +2070,7 @@ fn render_compact_target_row(target: &TargetReport) -> impl IntoElement {
         .child(
             div()
                 .flex_none()
-                .text_size(px(13.0))
+                .text_size(px(TEXT_MD))
                 .text_color(c(TEXT))
                 .child(target.name.clone()),
         )
@@ -1956,12 +2079,12 @@ fn render_compact_target_row(target: &TargetReport) -> impl IntoElement {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.0))
+                .text_size(px(TEXT_SM))
                 .text_color(c(TEXT_3))
                 .child(target.category.clone()),
         )
         .when_some(state_words(target.severity), |d, (w, tint)| {
-            d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
+            d.child(div().text_size(px(TEXT_SM)).text_color(c(tint)).child(w))
         })
         .child(size_of(target.total_bytes, target.threshold_gb))
 }
@@ -1977,18 +2100,18 @@ fn stepper(
     h_flex()
         .flex_none()
         .items_center()
-        .gap(px(2.0))
-        .child(Button::new(dec_id).xsmall().ghost().icon(IconName::Minus).on_click(on_dec))
+        .gap(px(GAP_2XS))
+        .child(Button::new(dec_id).small().ghost().icon(IconName::Minus).on_click(on_dec))
         .child(
             div()
                 .min_w(px(60.0))
                 .text_center()
                 .font_family(MONO)
-                .text_size(px(12.0))
+                .text_size(px(TEXT_SM))
                 .text_color(c(TEXT))
                 .child(value),
         )
-        .child(Button::new(inc_id).xsmall().ghost().icon(IconName::Plus).on_click(on_inc))
+        .child(Button::new(inc_id).small().ghost().icon(IconName::Plus).on_click(on_inc))
 }
 
 fn stepper_row(

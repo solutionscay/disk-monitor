@@ -78,5 +78,5 @@ These options also work without `--demo`:
 | --- | --- |
 | `--tab <tab>` | Open on `overview`, `targets`, `alerts` or `settings`. |
 | `--expand <ids>` | Open these rows. Use target ids and `disk:<mount>`, with commas between them. |
-| `--compose <id>` | Open the add-note form on a target id or `disk:<mount>`. |
+| `--compose <id>` | Open the note dialog to add a note to a target id or `disk:<mount>`. |
 | `--size <WxH>` | Set the window size in pixels. The default is 780x660. The minimum is 620x480. |

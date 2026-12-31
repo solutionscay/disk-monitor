@@ -28,7 +28,7 @@ It runs on Linux and macOS. A command-line tool, `disk-monitor-cli`, uses the sa
   - In your project folders: Rust `target/`, `node_modules/`, web build caches (`.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`) and Python environments (`.venv`, `venv`, `__pycache__`, `.pytest_cache`).
   - Global caches: Cargo, Rustup, npm, pnpm, Yarn, Bun, pip, uv, Poetry, Go, Gradle, Maven, Docker, Podman, Hugging Face, Ollama and the Trash. `~/.cache` is available, but it is off by default.
   - Your own folders and folder-name patterns.
-- Notes: You can attach notes to a disk or a target. A note can record a decision, a cleanup procedure, a warning or the result of a cleanup. The app and the CLI show the notes next to the data.
+- Notes: You can attach notes to a disk or a target. A note can record a decision, a cleanup procedure, a warning or the result of a cleanup. The app and the CLI show the notes next to the data. In the window, open a row and use **Add note** or **Edit**. A dialog opens, where you can change the note, pin it or delete it.
 - Unreadable folders: If the scanner cannot read a folder, the app shows the folder and the reason. It does not count the folder as 0 bytes.
 - Background mode: When you close the window, the scanner continues to run. The menu bar item (macOS) or the tray icon (Linux) shows the status and opens the window again. The alert history is in the **Alerts** tab.
 
