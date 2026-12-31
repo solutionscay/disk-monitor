@@ -1554,11 +1554,11 @@ impl Render for DiskMonitorView {
             .filter(|secs| scanning && *secs >= LONG_SCAN_SECS);
 
         let alert_count = snapshot
-            .as_ref()
+            .as_deref()
             .map(ScanSnapshot::active_alert_count)
             .unwrap_or(0);
         let worst = snapshot
-            .as_ref()
+            .as_deref()
             .map(ScanSnapshot::worst_severity)
             .unwrap_or(Severity::Ok);
 
@@ -1597,8 +1597,8 @@ impl Render for DiskMonitorView {
         ];
 
         let body = match self.tab {
-            ActiveTab::Overview => self.render_overview(snapshot.as_ref(), &config, cx),
-            ActiveTab::Targets => self.render_targets(snapshot.as_ref(), &config, cx),
+            ActiveTab::Overview => self.render_overview(snapshot.as_deref(), &config, cx),
+            ActiveTab::Targets => self.render_targets(snapshot.as_deref(), &config, cx),
             ActiveTab::Alerts => self.render_alerts(alert_count, cx),
             ActiveTab::Settings => self.render_settings(&config, cx),
         };
@@ -1657,7 +1657,7 @@ impl Render for DiskMonitorView {
 }
 
 /// A scan running longer than this may be waiting on a macOS privacy prompt.
-const LONG_SCAN_SECS: u64 = 15;
+pub const LONG_SCAN_SECS: u64 = 15;
 
 fn long_scan_message(secs: u64) -> String {
     if cfg!(target_os = "macos") {

@@ -99,7 +99,7 @@ OPTIONS:
     let tray_main = tray.clone();
 
     let shared = Arc::new(Mutex::new(SharedMonitor {
-        config,
+        config: Arc::new(config),
         snapshot: None,
         scanning: true,
         scan_started_at: Some(std::time::Instant::now()),
@@ -170,10 +170,15 @@ OPTIONS:
                         let _ = jobs.send(ConfigJob::Reload { done: None });
                     }
 
-                    // While a scan runs, redraw once a second so the footer timer moves.
+                    // While a long scan runs, redraw once a second so the footer timer moves.
+                    // Only when the timer text shows (after LONG_SCAN_SECS) and a window is open.
                     if ticks % 4 == 0
+                        && window_poll.lock().is_ok_and(|w| w.is_some())
                         && let Ok(guard) = shared_poll.lock()
                         && guard.scanning
+                        && guard
+                            .scan_started_at
+                            .is_some_and(|t| t.elapsed().as_secs() >= ui::LONG_SCAN_SECS)
                     {
                         guard.bump();
                     }
@@ -272,8 +277,13 @@ fn open_monitor_window(
     };
 
     let shared_close = shared.clone();
+    let slot_close = window_slot.clone();
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         window.on_window_should_close(cx, move |_window, cx| {
+            // No window: the timer stops redrawing.
+            if let Ok(mut slot) = slot_close.lock() {
+                *slot = None;
+            }
             let keep_bg = shared_close
                 .lock()
                 .map(|g| g.config.run_in_background)
@@ -337,7 +347,7 @@ fn spawn_demo_scanner(shared: Arc<Mutex<SharedMonitor>>, scan_rx: mpsc::Receiver
                         state.alerts.seed_demo_history();
                         first = false;
                     }
-                    state.snapshot = Some(snapshot);
+                    state.snapshot = Some(Arc::new(snapshot));
                     state.scanning = false;
                     state.scan_started_at = None;
                     state.bump();
@@ -445,7 +455,7 @@ fn apply_docker_refresh(
         let guard = shared.lock().unwrap();
         (guard.config.clone(), guard.snapshot.clone())
     };
-    let Some(mut snapshot) = snapshot else {
+    let Some(mut snapshot) = snapshot.as_deref().cloned() else {
         return false;
     };
     let cache = disk_monitor::docker::read_cache();
@@ -503,7 +513,7 @@ fn reclassify_last_scan(
         let guard = shared.lock().unwrap();
         (guard.config.clone(), guard.snapshot.clone())
     };
-    let Some(mut snapshot) = snapshot else {
+    let Some(mut snapshot) = snapshot.as_deref().cloned() else {
         return false;
     };
     if !disk_monitor::scanner::reclassify(&mut snapshot, &cfg) {
@@ -529,7 +539,7 @@ fn publish_snapshot(
         let state = &mut *guard;
         let fired = state.alerts.evaluate(&snapshot, &state.config);
         let tray = state.tray.clone();
-        state.snapshot = Some(snapshot);
+        state.snapshot = Some(Arc::new(snapshot));
         state.scanning = false;
         state.scan_started_at = None;
         state.bump();

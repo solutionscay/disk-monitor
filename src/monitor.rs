@@ -19,8 +19,10 @@ use std::sync::{Arc, Mutex};
 
 /// Shared application state accessed by the background threads and GPUI views.
 pub struct SharedMonitor {
-    pub config: AppConfig,
-    pub snapshot: Option<ScanSnapshot>,
+    /// The settings and the last snapshot are shared, never changed in place: readers clone
+    /// the handle under the lock and use it after the lock is released. Updates replace it.
+    pub config: Arc<AppConfig>,
+    pub snapshot: Option<Arc<ScanSnapshot>>,
     pub scanning: bool,
     /// When the scan in progress started (None when idle).
     pub scan_started_at: Option<std::time::Instant>,
@@ -72,7 +74,7 @@ impl SharedMonitor {
     /// app settings only redraw). Window edits and external edits both go through here.
     fn set_config(&mut self, new: AppConfig) {
         let effect = ChangeEffect::between(&self.config, &new);
-        self.config = new;
+        self.config = Arc::new(new);
         if effect.scan {
             self.trigger_scan();
         } else if effect.reclassify {
@@ -97,7 +99,7 @@ impl SharedMonitor {
             }
             _ => {
                 // Demo mode: the change stays in memory.
-                let mut new = self.config.clone();
+                let mut new = (*self.config).clone();
                 edit(&mut new);
                 self.set_config(new);
                 self.bump();
@@ -147,7 +149,7 @@ fn apply_config_job(
 ) -> bool {
     // No file: build on the settings in memory and create it.
     let in_memory = match shared.lock() {
-        Ok(guard) => guard.config.clone(),
+        Ok(guard) => (*guard.config).clone(),
         Err(_) => return false,
     };
     let result = update_config_at(path, || in_memory, edit);
@@ -228,7 +230,7 @@ mod tests {
         let (scan_trigger, rx) = mpsc::channel();
         (
         Mutex::new(SharedMonitor {
-            config,
+            config: Arc::new(config),
             snapshot: None,
             scanning: false,
             scan_started_at: None,
