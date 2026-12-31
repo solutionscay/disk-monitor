@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Disk Monitor
+Comment=Monitor disks and developer caches, and alert when they get full
+Exec=disk-monitor
+Icon=com.solutionscay.disk-monitor
+Categories=System;Monitor;
+Keywords=disk;storage;cache;cleanup;
+StartupWMClass=com.solutionscay.disk-monitor
+Terminal=false

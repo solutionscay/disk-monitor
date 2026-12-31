@@ -50,8 +50,9 @@ echo "==> Stopping a running $APP_NAME, if any"
 pkill -f "$APP_NAME.app/Contents/MacOS/disk-monitor" 2>/dev/null && sleep 1 || true
 
 echo "==> Writing $APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$HOME/.cargo/bin/disk-monitor" "$APP/Contents/MacOS/disk-monitor"
+cp "$REPO/assets/icons/disk-monitor.icns" "$APP/Contents/Resources/disk-monitor.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -61,6 +62,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleExecutable</key><string>disk-monitor</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>disk-monitor</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>

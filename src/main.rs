@@ -232,6 +232,16 @@ OPTIONS:
         });
 }
 
+/// App id and .desktop file name. Matches the macOS bundle id.
+const APP_ID: &str = "com.solutionscay.disk-monitor";
+
+fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    let png = include_bytes!("../assets/icons/png/disk-monitor-256.png");
+    image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()
+        .map(|img| Arc::new(img.to_rgba8()))
+}
+
 fn open_monitor_window(
     cx: &mut App,
     shared: Arc<Mutex<SharedMonitor>>,
@@ -243,6 +253,10 @@ fn open_monitor_window(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(620.0), px(480.0))),
         window_background: WindowBackgroundAppearance::Transparent,
+        // Wayland desktops find the icon through the .desktop file with this name.
+        app_id: Some(APP_ID.to_string()),
+        // X11 takes the icon from the window itself.
+        icon: window_icon(),
         ..TitleBar::window_options()
     };
 
