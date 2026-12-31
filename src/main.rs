@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tray::{TrayCommand, TrayController};
-use monitor::{ConfigJob, SharedMonitor};
+use monitor::{ConfigJob, ScanRequest, SharedMonitor};
 use ui::DiskMonitorView;
 
 type WindowSlot = Arc<Mutex<Option<(AnyWindowHandle, Entity<DiskMonitorView>)>>>;
@@ -90,7 +90,7 @@ OPTIONS:
     } else {
         AppConfig::load()
     };
-    let (scan_tx, scan_rx) = mpsc::channel::<()>();
+    let (scan_tx, scan_rx) = mpsc::channel::<ScanRequest>();
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
     let generation = Arc::new(AtomicU64::new(0));
 
@@ -319,7 +319,7 @@ fn spawn_notifier(shared: Arc<Mutex<SharedMonitor>>) -> mpsc::Sender<AlertEvent>
 
 /// Demo mode: answer every scan request with the made-up snapshot for the current config,
 /// so settings changed in the window (a disk's watch, a threshold) show up.
-fn spawn_demo_scanner(shared: Arc<Mutex<SharedMonitor>>, scan_rx: mpsc::Receiver<()>) {
+fn spawn_demo_scanner(shared: Arc<Mutex<SharedMonitor>>, scan_rx: mpsc::Receiver<ScanRequest>) {
     thread::Builder::new()
         .name("disk-monitor-demo".into())
         .spawn(move || {
@@ -352,82 +352,145 @@ fn spawn_demo_scanner(shared: Arc<Mutex<SharedMonitor>>, scan_rx: mpsc::Receiver
 
 fn spawn_background_scanner(
     shared: Arc<Mutex<SharedMonitor>>,
-    scan_rx: mpsc::Receiver<()>,
+    scan_rx: mpsc::Receiver<ScanRequest>,
     notify_tx: mpsc::Sender<AlertEvent>,
     config_jobs: mpsc::Sender<ConfigJob>,
 ) {
     thread::Builder::new()
         .name("disk-monitor-scanner".into())
-        .spawn(move || loop {
-            // Scan with the newest settings: the worker reloads a changed file first.
-            monitor::reload_config_and_wait(&config_jobs);
-            let cfg = {
-                let mut guard = shared.lock().unwrap();
-                guard.scanning = true;
-                guard.scan_started_at = Some(std::time::Instant::now());
-                guard.bump();
-                guard.config.clone()
-            };
-
-            // Docker storage needs the daemon, which can be slow: measure it in the
-            // background, and scan again when the new size is in the cache.
-            if docker_needs_daemon(&cfg) {
-                let rescan = shared.lock().unwrap().scan_trigger.clone();
-                disk_monitor::docker::refresh_in_background(disk_monitor::docker::MAX_AGE, move || {
-                    let _ = rescan.send(());
-                });
-            }
-
-            let snapshot = run_scan_with_options(
-                &cfg,
-                ScanOptions {
-                    max_hits_per_target: Some(25),
-                },
-            );
-            let _ = save_latest_snapshot(&snapshot);
-
-            // The tray call can block (ksni talks to D-Bus), so make it without the lock.
-            let tray_summary = format_tray_summary(&snapshot);
-            let tray_severity = snapshot.worst_severity();
-            let (to_notify, tray) = {
-                let mut guard = shared.lock().unwrap();
-                let state = &mut *guard;
-                let fired = state.alerts.evaluate(&snapshot, &state.config);
-                let tray = state.tray.clone();
-                state.snapshot = Some(snapshot);
-                state.scanning = false;
-                state.scan_started_at = None;
-                state.bump();
-                let fired = if state.config.desktop_notifications {
-                    fired
-                } else {
-                    Vec::new()
-                };
-                (fired, tray)
-            };
-
-            if let Some(tray) = tray {
-                tray.update(tray_summary, tray_severity);
-            }
-
-            // Hand notifications off only after the shared lock is released.
-            for event in to_notify {
-                let _ = notify_tx.send(event);
-            }
-
-            let wait_secs = shared
-                .lock()
-                .map(|g| g.config.scan_interval_minutes.max(1) * 60)
-                .unwrap_or(900);
-
-            match scan_rx.recv_timeout(Duration::from_secs(wait_secs)) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {
-                    while scan_rx.try_recv().is_ok() {}
+        .spawn(move || {
+            let mut request = ScanRequest::Scan;
+            let mut last_scan = std::time::Instant::now();
+            loop {
+                match request {
+                    ScanRequest::Scan => {
+                        run_full_scan(&shared, &notify_tx, &config_jobs);
+                        last_scan = std::time::Instant::now();
+                    }
+                    ScanRequest::Reclassify => {
+                        // New thresholds or watches: reuse the last measurements. Scan only
+                        // if there are none, or an enabled target has none.
+                        if !reclassify_last_scan(&shared, &notify_tx) {
+                            run_full_scan(&shared, &notify_tx, &config_jobs);
+                            last_scan = std::time::Instant::now();
+                        }
+                    }
+                    ScanRequest::Reschedule => {}
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+
+                let interval = shared
+                    .lock()
+                    .map(|g| g.config.scan_interval_minutes.max(1) * 60)
+                    .unwrap_or(900);
+                let wait = (last_scan + Duration::from_secs(interval))
+                    .saturating_duration_since(std::time::Instant::now());
+                request = match scan_rx.recv_timeout(wait) {
+                    // Several requests may be queued: do the biggest one once.
+                    Ok(first) => scan_rx.try_iter().fold(first, |a, b| match (a, b) {
+                        (ScanRequest::Scan, _) | (_, ScanRequest::Scan) => ScanRequest::Scan,
+                        (ScanRequest::Reclassify, _) | (_, ScanRequest::Reclassify) => {
+                            ScanRequest::Reclassify
+                        }
+                        _ => ScanRequest::Reschedule,
+                    }),
+                    Err(mpsc::RecvTimeoutError::Timeout) => ScanRequest::Scan,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
             }
         })
         .expect("failed to spawn scanner thread");
+}
+
+/// Walk the disks and targets with the newest settings, then publish the result.
+fn run_full_scan(
+    shared: &Arc<Mutex<SharedMonitor>>,
+    notify_tx: &mpsc::Sender<AlertEvent>,
+    config_jobs: &mpsc::Sender<ConfigJob>,
+) {
+    // Scan with the newest settings: the worker reloads a changed file first.
+    monitor::reload_config_and_wait(config_jobs);
+    let cfg = {
+        let mut guard = shared.lock().unwrap();
+        guard.scanning = true;
+        guard.scan_started_at = Some(std::time::Instant::now());
+        guard.bump();
+        guard.config.clone()
+    };
+
+    // Docker storage needs the daemon, which can be slow: measure it in the
+    // background, and scan again when the new size is in the cache.
+    if docker_needs_daemon(&cfg) {
+        let rescan = shared.lock().unwrap().scan_trigger.clone();
+        disk_monitor::docker::refresh_in_background(disk_monitor::docker::MAX_AGE, move || {
+            let _ = rescan.send(ScanRequest::Scan);
+        });
+    }
+
+    let snapshot = run_scan_with_options(
+        &cfg,
+        ScanOptions {
+            max_hits_per_target: Some(25),
+        },
+    );
+    publish_snapshot(shared, notify_tx, snapshot);
+}
+
+/// Apply the current settings to the last measurements and publish them. Returns false if
+/// that is not possible and a full scan is needed.
+fn reclassify_last_scan(
+    shared: &Arc<Mutex<SharedMonitor>>,
+    notify_tx: &mpsc::Sender<AlertEvent>,
+) -> bool {
+    let (cfg, snapshot) = {
+        let guard = shared.lock().unwrap();
+        (guard.config.clone(), guard.snapshot.clone())
+    };
+    let Some(mut snapshot) = snapshot else {
+        return false;
+    };
+    if !disk_monitor::scanner::reclassify(&mut snapshot, &cfg) {
+        return false;
+    }
+    publish_snapshot(shared, notify_tx, snapshot);
+    true
+}
+
+/// Save the snapshot to the cache, evaluate alerts, and update the window and the tray.
+fn publish_snapshot(
+    shared: &Arc<Mutex<SharedMonitor>>,
+    notify_tx: &mpsc::Sender<AlertEvent>,
+    snapshot: ScanSnapshot,
+) {
+    let _ = save_latest_snapshot(&snapshot);
+
+    // The tray call can block (ksni talks to D-Bus), so make it without the lock.
+    let tray_summary = format_tray_summary(&snapshot);
+    let tray_severity = snapshot.worst_severity();
+    let (to_notify, tray) = {
+        let mut guard = shared.lock().unwrap();
+        let state = &mut *guard;
+        let fired = state.alerts.evaluate(&snapshot, &state.config);
+        let tray = state.tray.clone();
+        state.snapshot = Some(snapshot);
+        state.scanning = false;
+        state.scan_started_at = None;
+        state.bump();
+        let fired = if state.config.desktop_notifications {
+            fired
+        } else {
+            Vec::new()
+        };
+        (fired, tray)
+    };
+
+    if let Some(tray) = tray {
+        tray.update(tray_summary, tray_severity);
+    }
+
+    // Hand notifications off only after the shared lock is released.
+    for event in to_notify {
+        let _ = notify_tx.send(event);
+    }
 }
 
 /// True if an enabled target watches the Docker root and only the daemon can measure it.

@@ -406,22 +406,7 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
         let used = total.saturating_sub(available);
         let used_percent = (used as f64 / total as f64) * 100.0;
 
-        let settings = config.disk_settings(&mount);
-        let warn = settings.warn_percent.unwrap_or(config.disk_warn_percent);
-        let critical = settings
-            .critical_percent
-            .unwrap_or(config.disk_critical_percent);
-        let severity = if !settings.enabled {
-            Severity::Ok
-        } else if used_percent >= critical as f64 {
-            Severity::Critical
-        } else if used_percent >= warn as f64 {
-            Severity::Warning
-        } else {
-            Severity::Ok
-        };
-
-        reports.push(DiskReport {
+        let mut report = DiskReport {
             name: disk.name().to_string_lossy().to_string(),
             mount_point: mount,
             file_system: fs_type,
@@ -429,19 +414,125 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
             available_bytes: available,
             used_bytes: used,
             used_percent,
-            severity,
-            watched: settings.enabled,
-            warn_percent: Some(warn),
-            critical_percent: Some(critical),
-        });
+            severity: Severity::Ok,
+            watched: true,
+            warn_percent: None,
+            critical_percent: None,
+        };
+        classify_disk(&mut report, config);
+        reports.push(report);
     }
 
-    reports.sort_by(|a, b| {
+    sort_disks(&mut reports);
+    reports
+}
+
+/// Set a disk's watch, thresholds and severity from the config. Uses the measured
+/// `used_percent`; reads nothing from the disk.
+fn classify_disk(disk: &mut DiskReport, config: &AppConfig) {
+    let settings = config.disk_settings(&disk.mount_point);
+    let warn = settings.warn_percent.unwrap_or(config.disk_warn_percent);
+    let critical = settings
+        .critical_percent
+        .unwrap_or(config.disk_critical_percent);
+    disk.severity = if !settings.enabled {
+        Severity::Ok
+    } else if disk.used_percent >= critical as f64 {
+        Severity::Critical
+    } else if disk.used_percent >= warn as f64 {
+        Severity::Warning
+    } else {
+        Severity::Ok
+    };
+    disk.watched = settings.enabled;
+    disk.warn_percent = Some(warn);
+    disk.critical_percent = Some(critical);
+}
+
+fn sort_disks(disks: &mut [DiskReport]) {
+    disks.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
             .then_with(|| a.mount_point.cmp(&b.mount_point))
     });
-    reports
+}
+
+/// Warning at the threshold, critical at twice the threshold.
+fn target_severity(total_bytes: u64, threshold_bytes: u64) -> Severity {
+    if total_bytes >= threshold_bytes.saturating_mul(2) && threshold_bytes > 0 {
+        Severity::Critical
+    } else if total_bytes >= threshold_bytes && threshold_bytes > 0 {
+        Severity::Warning
+    } else {
+        Severity::Ok
+    }
+}
+
+fn sort_targets(targets: &mut [TargetReport]) {
+    targets.sort_by(|a, b| {
+        b.enabled
+            .cmp(&a.enabled)
+            .then_with(|| b.severity.cmp(&a.severity))
+            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+    });
+}
+
+fn disabled_target_report(target: &WatchTarget) -> TargetReport {
+    TargetReport {
+        id: target.id.clone(),
+        name: target.name.clone(),
+        category: target.category.clone(),
+        description: target.description.clone(),
+        enabled: false,
+        total_bytes: 0,
+        threshold_bytes: (target.threshold_gb * BYTES_PER_GIB) as u64,
+        threshold_gb: target.threshold_gb,
+        match_count: 0,
+        top_hits: Vec::new(),
+        severity: Severity::Ok,
+        unreadable_count: 0,
+        unreadable: Vec::new(),
+    }
+}
+
+/// Apply new thresholds and watch settings to the measurements in `snapshot`, without a
+/// new scan: disk thresholds and watches, target thresholds, names, disabled and removed
+/// targets. Returns false, and changes nothing, if an enabled target has no measurement
+/// in the snapshot (it is new or was disabled); that needs a scan.
+pub fn reclassify(snapshot: &mut ScanSnapshot, config: &AppConfig) -> bool {
+    let measured = |id: &str| snapshot.targets.iter().any(|t| t.id == id && t.enabled);
+    if config.targets.iter().any(|t| t.enabled && !measured(&t.id)) {
+        return false;
+    }
+    for disk in &mut snapshot.disks {
+        classify_disk(disk, config);
+    }
+    sort_disks(&mut snapshot.disks);
+
+    let mut old: Vec<TargetReport> = std::mem::take(&mut snapshot.targets);
+    snapshot.targets = config
+        .targets
+        .iter()
+        .map(|target| {
+            if !target.enabled {
+                return disabled_target_report(target);
+            }
+            let ix = old
+                .iter()
+                .position(|r| r.id == target.id)
+                .expect("checked above: every enabled target is measured");
+            let mut report = old.swap_remove(ix);
+            report.name = target.name.clone();
+            report.category = target.category.clone();
+            report.description = target.description.clone();
+            report.threshold_gb = target.threshold_gb;
+            report.threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
+            report.severity = target_severity(report.total_bytes, report.threshold_bytes);
+            report
+        })
+        .collect();
+    sort_targets(&mut snapshot.targets);
+    true
 }
 
 /// Expand the configured project roots and keep the ones that can be listed. Roots that are
@@ -500,12 +591,7 @@ fn scan_targets_in_roots(
         })
         .collect();
 
-    reports.sort_by(|a, b| {
-        b.enabled
-            .cmp(&a.enabled)
-            .then_with(|| b.severity.cmp(&a.severity))
-            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
-    });
+    sort_targets(&mut reports);
     reports
 }
 
@@ -517,21 +603,7 @@ fn scan_single_target(
 ) -> TargetReport {
     let threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
     if !target.enabled {
-        return TargetReport {
-            id: target.id.clone(),
-            name: target.name.clone(),
-            category: target.category.clone(),
-            description: target.description.clone(),
-            enabled: false,
-            total_bytes: 0,
-            threshold_bytes,
-            threshold_gb: target.threshold_gb,
-            match_count: 0,
-            top_hits: Vec::new(),
-            severity: Severity::Ok,
-            unreadable_count: 0,
-            unreadable: Vec::new(),
-        };
+        return disabled_target_report(target);
     }
 
     let mut issues = IssueLog::default();
@@ -549,13 +621,7 @@ fn scan_single_target(
         hits.truncate(limit);
     }
 
-    let severity = if total_bytes >= threshold_bytes.saturating_mul(2) && threshold_bytes > 0 {
-        Severity::Critical
-    } else if total_bytes >= threshold_bytes && threshold_bytes > 0 {
-        Severity::Warning
-    } else {
-        Severity::Ok
-    };
+    let severity = target_severity(total_bytes, threshold_bytes);
 
     TargetReport {
         id: target.id.clone(),
@@ -985,5 +1051,54 @@ mod tests {
         let snap: ScanSnapshot = serde_json::from_str(json).unwrap();
         assert!(snap.root_issues.is_empty());
         assert_eq!(snap.targets[0].unreadable_count, 0);
+    }
+
+    #[test]
+    fn reclassify_applies_new_thresholds_without_a_scan() {
+        use crate::config::{WatchKind, WatchTarget};
+        let dir = std::env::temp_dir().join(format!("disk-monitor-reclass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), vec![1u8; 10_000]).unwrap();
+        let target = |id: &str, enabled: bool, gb: f64| WatchTarget {
+            id: id.into(),
+            name: id.into(),
+            category: String::new(),
+            description: String::new(),
+            enabled,
+            threshold_gb: gb,
+            builtin: false,
+            kind: WatchKind::Paths { paths: vec![dir.display().to_string()] },
+        };
+        let mut config = AppConfig::default();
+        config.targets = vec![target("t", true, 1.0), target("off", false, 1.0)];
+        let mut snap = run_scan(&config);
+        let bytes = snap.targets.iter().find(|t| t.id == "t").unwrap().total_bytes;
+        assert!(bytes > 0);
+
+        // A lower threshold, and disk thresholds that every used disk passes.
+        config.targets[0].threshold_gb = bytes as f64 / BYTES_PER_GIB * 0.75;
+        config.disk_warn_percent = 1;
+        config.disk_critical_percent = 2;
+        assert!(reclassify(&mut snap, &config));
+        let t = snap.targets.iter().find(|t| t.id == "t").unwrap();
+        assert_eq!(t.total_bytes, bytes, "same measurement");
+        assert_eq!(t.severity, Severity::Warning);
+        for d in snap.disks.iter().filter(|d| d.used_percent >= 2.0) {
+            assert_eq!(d.severity, Severity::Critical, "{}", d.mount_point);
+        }
+
+        // Disabled and removed targets need no scan.
+        config.targets[0].enabled = false;
+        config.targets.pop();
+        assert!(reclassify(&mut snap, &config));
+        assert_eq!(snap.targets.len(), 1);
+        assert!(!snap.targets[0].enabled);
+
+        // A newly enabled target has no measurement: that needs a scan.
+        config.targets[0].enabled = true;
+        assert!(!reclassify(&mut snap, &config));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

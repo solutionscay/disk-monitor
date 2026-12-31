@@ -7,7 +7,9 @@
 
 use crate::alerts::AlertEngine;
 use crate::tray::TrayController;
-use disk_monitor::config::{AppConfig, ConfigFingerprint, ConfigUpdateError, update_config_at};
+use disk_monitor::config::{
+    AppConfig, ChangeEffect, ConfigFingerprint, ConfigUpdateError, update_config_at,
+};
 use disk_monitor::scanner::ScanSnapshot;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +26,7 @@ pub struct SharedMonitor {
     pub alerts: AlertEngine,
     pub status_message: Option<String>,
     pub tray: Option<Arc<TrayController>>,
-    pub scan_trigger: Sender<()>,
+    pub scan_trigger: Sender<ScanRequest>,
     pub generation: Arc<AtomicU64>,
     /// Version of `config.toml` that `config` was last loaded from or saved to.
     pub config_fingerprint: Option<ConfigFingerprint>,
@@ -34,19 +36,47 @@ pub struct SharedMonitor {
     pub config_jobs: Option<Sender<ConfigJob>>,
 }
 
+/// What the scanner thread should do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanRequest {
+    /// Measure again: walk the disks and targets.
+    Scan,
+    /// Apply the current settings to the last measurements: severities, alerts, tray and
+    /// cache. No walk.
+    Reclassify,
+    /// The scan interval changed: wait for the new deadline.
+    Reschedule,
+}
+
 /// A settings change from the window.
 pub type ConfigEdit = Box<dyn FnOnce(&mut AppConfig) + Send>;
 
 pub enum ConfigJob {
     /// Apply an edit on top of the file as it is on disk now, save it, and publish it.
-    Apply { edit: ConfigEdit, rescan: bool },
+    Apply { edit: ConfigEdit },
     /// Reload `config.toml` if another process changed it. `done` is told when finished.
     Reload { done: Option<Sender<()>> },
 }
 
 impl SharedMonitor {
     pub fn trigger_scan(&self) {
-        let _ = self.scan_trigger.send(());
+        let _ = self.scan_trigger.send(ScanRequest::Scan);
+    }
+
+    /// Replace the settings and ask the scanner for what the change needs: a scan, a
+    /// reclassification of the last measurements, a new schedule, or nothing (notes and
+    /// app settings only redraw). Window edits and external edits both go through here.
+    fn set_config(&mut self, new: AppConfig) {
+        let effect = ChangeEffect::between(&self.config, &new);
+        self.config = new;
+        if effect.scan {
+            self.trigger_scan();
+        } else if effect.reclassify {
+            let _ = self.scan_trigger.send(ScanRequest::Reclassify);
+        }
+        if effect.reschedule {
+            let _ = self.scan_trigger.send(ScanRequest::Reschedule);
+        }
     }
 
     pub fn bump(&self) {
@@ -56,21 +86,17 @@ impl SharedMonitor {
     /// Change the settings from the window. The change is saved by the config worker, so
     /// this returns at once; the window redraws when the worker publishes the result. If the
     /// file cannot be read or parsed, nothing is saved and the window shows the error.
-    pub fn change_config(&mut self, rescan: bool, edit: impl FnOnce(&mut AppConfig) + Send + 'static) {
+    pub fn change_config(&mut self, edit: impl FnOnce(&mut AppConfig) + Send + 'static) {
         match &self.config_jobs {
             Some(jobs) if !self.demo => {
-                let _ = jobs.send(ConfigJob::Apply {
-                    edit: Box::new(edit),
-                    rescan,
-                });
+                let _ = jobs.send(ConfigJob::Apply { edit: Box::new(edit) });
             }
             _ => {
                 // Demo mode: the change stays in memory.
-                edit(&mut self.config);
+                let mut new = self.config.clone();
+                edit(&mut new);
+                self.set_config(new);
                 self.bump();
-                if rescan {
-                    self.trigger_scan();
-                }
             }
         }
     }
@@ -84,15 +110,11 @@ pub fn spawn_config_worker(shared: Arc<Mutex<SharedMonitor>>, path: PathBuf) -> 
         .spawn(move || {
             for job in rx {
                 match job {
-                    ConfigJob::Apply { edit, rescan } => {
-                        apply_config_job(&shared, &path, edit, rescan);
+                    ConfigJob::Apply { edit } => {
+                        apply_config_job(&shared, &path, edit);
                     }
                     ConfigJob::Reload { done } => {
-                        if reload_config_job(&shared, &path) {
-                            if let Ok(guard) = shared.lock() {
-                                guard.trigger_scan();
-                            }
-                        }
+                        reload_config_job(&shared, &path);
                         if let Some(done) = done {
                             let _ = done.send(());
                         }
@@ -118,7 +140,6 @@ fn apply_config_job(
     shared: &Mutex<SharedMonitor>,
     path: &Path,
     edit: impl FnOnce(&mut AppConfig),
-    rescan: bool,
 ) -> bool {
     // No file: build on the settings in memory and create it.
     let in_memory = match shared.lock() {
@@ -131,7 +152,7 @@ fn apply_config_job(
     };
     let saved = match result {
         Ok(update) => {
-            state.config = update.config;
+            state.set_config(update.config);
             state.config_fingerprint = update.fingerprint;
             state.status_message = None;
             true
@@ -141,16 +162,13 @@ fn apply_config_job(
             false
         }
         Err(ConfigUpdateError::Save { config, error }) => {
-            state.config = config;
+            state.set_config(config);
             state.config_fingerprint = ConfigFingerprint::of(path);
             state.status_message = Some(format!("Config save failed: {error}"));
             false
         }
     };
     state.bump();
-    if saved && rescan {
-        state.trigger_scan();
-    }
     saved
 }
 
@@ -174,7 +192,7 @@ fn reload_config_job(shared: &Mutex<SharedMonitor>, path: &Path) -> bool {
     state.config_fingerprint = current;
     match loaded {
         Ok(Some(cfg)) => {
-            state.config = cfg;
+            state.set_config(cfg);
             state.status_message = None;
             state.bump();
             true
@@ -196,7 +214,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn monitor(config: AppConfig, fingerprint: Option<ConfigFingerprint>) -> Mutex<SharedMonitor> {
-        let (scan_trigger, _rx) = mpsc::channel();
+        monitor_rx(config, fingerprint).0
+    }
+
+    fn monitor_rx(
+        config: AppConfig,
+        fingerprint: Option<ConfigFingerprint>,
+    ) -> (Mutex<SharedMonitor>, mpsc::Receiver<ScanRequest>) {
+        let (scan_trigger, rx) = mpsc::channel();
+        (
         Mutex::new(SharedMonitor {
             config,
             snapshot: None,
@@ -210,7 +236,7 @@ mod tests {
             config_fingerprint: fingerprint,
             demo: false,
             config_jobs: None,
-        })
+        }), rx)
     }
 
     fn temp_path(name: &str) -> PathBuf {
@@ -241,7 +267,7 @@ mod tests {
         cli.save_to(&path).unwrap();
 
         // The user changes a setting in the window: the note survives.
-        assert!(apply_config_job(&shared, &path, |c| c.disk_warn_percent = 70, false));
+        assert!(apply_config_job(&shared, &path, |c| c.disk_warn_percent = 70));
         let on_disk = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
         assert_eq!(on_disk.disk_warn_percent, 70);
         assert!(on_disk.notes.iter().any(|n| n.title == "from the CLI"));
@@ -249,7 +275,7 @@ mod tests {
 
         // A broken file is not written over, and the window says why.
         fs::write(&path, "not = = toml").unwrap();
-        assert!(!apply_config_job(&shared, &path, |c| c.disk_warn_percent = 60, false));
+        assert!(!apply_config_job(&shared, &path, |c| c.disk_warn_percent = 60));
         assert_eq!(fs::read_to_string(&path).unwrap(), "not = = toml");
         let state = shared.lock().unwrap();
         assert!(state.status_message.as_deref().unwrap_or("").contains("Change not saved"));
@@ -318,7 +344,7 @@ mod tests {
         let worker_shared = shared.clone();
         let worker_path = path.clone();
         let worker = std::thread::spawn(move || {
-            apply_config_job(&worker_shared, &worker_path, |c| c.disk_warn_percent = 71, false)
+            apply_config_job(&worker_shared, &worker_path, |c| c.disk_warn_percent = 71)
         });
 
         // The change is blocked on the file lock for 300 ms. The mutex must stay free.
@@ -336,6 +362,63 @@ mod tests {
         drop(file_lock);
         assert!(worker.join().unwrap());
         assert_eq!(shared.lock().unwrap().config.disk_warn_percent, 71);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Review finding 5: a change asks only for what it needs, and the same change made in
+    /// the window or in the file (CLI, agent) asks for the same thing.
+    #[test]
+    fn window_and_external_edits_request_the_same_work() {
+        let path = temp_path("effect");
+        AppConfig::with_presets(false).save_to(&path).unwrap();
+        let (shared, rx) = monitor_rx(
+            AppConfig::try_load_existing_from(&path).unwrap().unwrap(),
+            ConfigFingerprint::of(&path),
+        );
+        let requests = || rx.try_iter().collect::<Vec<_>>();
+        let note = |c: &mut AppConfig| {
+            c.add_note(
+                NoteSubject::target("rust-target"),
+                NoteKind::Info,
+                "n".into(),
+                String::new(),
+                "test".into(),
+                false,
+            );
+        };
+        let external = |edit: &dyn Fn(&mut AppConfig)| {
+            let mut c = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
+            edit(&mut c);
+            // The fingerprint is mtime and size: let the clock move, as for a real CLI run.
+            std::thread::sleep(Duration::from_millis(20));
+            c.save_to(&path).unwrap();
+            assert!(reload_config_job(&shared, &path));
+        };
+
+        // Notes: redraw only.
+        assert!(apply_config_job(&shared, &path, note));
+        assert_eq!(requests(), vec![]);
+        external(&note);
+        assert_eq!(requests(), vec![]);
+
+        // Thresholds: reclassify the last measurements.
+        assert!(apply_config_job(&shared, &path, |c| c.targets[0].threshold_gb += 1.0));
+        assert_eq!(requests(), vec![ScanRequest::Reclassify]);
+        external(&|c| c.targets[0].threshold_gb += 1.0);
+        assert_eq!(requests(), vec![ScanRequest::Reclassify]);
+
+        // Interval: new schedule.
+        assert!(apply_config_job(&shared, &path, |c| c.scan_interval_minutes += 1));
+        assert_eq!(requests(), vec![ScanRequest::Reschedule]);
+        external(&|c| c.scan_interval_minutes += 10);
+        assert_eq!(requests(), vec![ScanRequest::Reschedule]);
+
+        // Project roots: a new scan.
+        assert!(apply_config_job(&shared, &path, |c| c.project_roots.push("/tmp/a".into())));
+        assert_eq!(requests(), vec![ScanRequest::Scan]);
+        external(&|c| c.project_roots.push("/tmp/bb".into()));
+        assert_eq!(requests(), vec![ScanRequest::Scan]);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

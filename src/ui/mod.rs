@@ -191,13 +191,13 @@ impl DiskMonitorView {
         view
     }
 
-    fn mutate_config<F>(&mut self, cx: &mut Context<Self>, trigger_rescan: bool, f: F)
+    fn mutate_config<F>(&mut self, cx: &mut Context<Self>, f: F)
     where
         F: FnOnce(&mut AppConfig) + Send + 'static,
     {
         // The config worker saves the change; this only queues it.
         if let Ok(mut guard) = self.shared.lock() {
-            guard.change_config(trigger_rescan, f);
+            guard.change_config(f);
         }
         cx.notify();
     }
@@ -444,7 +444,7 @@ impl DiskMonitorView {
         }
         let (subject, editing, kind, pinned) =
             (form.subject.clone(), form.editing.clone(), form.kind, form.pinned);
-        self.mutate_config(cx, false, move |cfg| match editing {
+        self.mutate_config(cx, move |cfg| match editing {
             Some(id) => {
                 if let Some(note) = cfg.note_mut(&id) {
                     note.kind = kind;
@@ -463,7 +463,7 @@ impl DiskMonitorView {
 
     fn delete_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.note_form.as_ref().and_then(|f| f.editing.clone()) {
-            self.mutate_config(cx, false, move |cfg| {
+            self.mutate_config(cx, move |cfg| {
                 cfg.remove_note(&id);
             });
         }
@@ -640,7 +640,7 @@ impl DiskMonitorView {
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     let val = *checked;
                                     let mount = mount_toggle.clone();
-                                    this.mutate_config(cx, true, move |cfg| {
+                                    this.mutate_config(cx, move |cfg| {
                                         cfg.disk_settings_mut(&mount).enabled = val;
                                         cfg.prune_disk_settings();
                                     });
@@ -674,7 +674,7 @@ impl DiskMonitorView {
             cx.notify();
             return;
         }
-        self.mutate_config(cx, true, move |cfg| {
+        self.mutate_config(cx, move |cfg| {
             if !cfg.project_roots.contains(&raw) {
                 cfg.project_roots.push(raw);
             }
@@ -736,7 +736,7 @@ impl DiskMonitorView {
             kind,
         };
 
-        self.mutate_config(cx, true, move |cfg| {
+        self.mutate_config(cx, move |cfg| {
             cfg.targets.push(target);
         });
         self.target_name_input
@@ -1228,12 +1228,12 @@ impl DiskMonitorView {
                 "warn-dec",
                 "warn-inc",
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, true, move |c| {
+                    this.mutate_config(cx, move |c| {
                         c.disk_warn_percent = c.disk_warn_percent.saturating_sub(5).max(50);
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, true, move |c| {
+                    this.mutate_config(cx, move |c| {
                         c.disk_warn_percent =
                             (c.disk_warn_percent + 5).min(c.disk_critical_percent.saturating_sub(5));
                     });
@@ -1245,7 +1245,7 @@ impl DiskMonitorView {
                 "crit-dec",
                 "crit-inc",
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, true, move |c| {
+                    this.mutate_config(cx, move |c| {
                         c.disk_critical_percent = c
                             .disk_critical_percent
                             .saturating_sub(5)
@@ -1253,7 +1253,7 @@ impl DiskMonitorView {
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, true, move |c| {
+                    this.mutate_config(cx, move |c| {
                         c.disk_critical_percent = (c.disk_critical_percent + 5).min(98);
                     });
                 }),
@@ -1264,7 +1264,7 @@ impl DiskMonitorView {
                 "int-dec",
                 "int-inc",
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, false, move |c| {
+                    this.mutate_config(cx, move |c| {
                         c.scan_interval_minutes = match c.scan_interval_minutes {
                             0..=5 => 1,
                             6..=15 => 5,
@@ -1274,7 +1274,7 @@ impl DiskMonitorView {
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, false, move |c| {
+                    this.mutate_config(cx, move |c| {
                         c.scan_interval_minutes = match c.scan_interval_minutes {
                             0..=1 => 5,
                             2..=5 => 15,
@@ -1290,12 +1290,12 @@ impl DiskMonitorView {
                 "cool-dec",
                 "cool-inc",
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, false, move |c| {
+                    this.mutate_config(cx, move |c| {
                         c.alert_cooldown_minutes = c.alert_cooldown_minutes.saturating_sub(15).max(5);
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, false, move |c| {
+                    this.mutate_config(cx, move |c| {
                         c.alert_cooldown_minutes = (c.alert_cooldown_minutes + 15).min(360);
                     });
                 }),
@@ -1310,7 +1310,7 @@ impl DiskMonitorView {
                             .checked(config.desktop_notifications)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let val = *checked;
-                                this.mutate_config(cx, false, move |c| c.desktop_notifications = val);
+                                this.mutate_config(cx, move |c| c.desktop_notifications = val);
                             })),
                     ),
             )
@@ -1327,7 +1327,7 @@ impl DiskMonitorView {
                             .checked(config.run_in_background)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let val = *checked;
-                                this.mutate_config(cx, false, move |c| c.run_in_background = val);
+                                this.mutate_config(cx, move |c| c.run_in_background = val);
                             })),
                     ),
             )
@@ -1350,7 +1350,7 @@ impl DiskMonitorView {
                             .ghost()
                             .label("Remove")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mutate_config(cx, true, move |c| {
+                                this.mutate_config(cx, move |c| {
                                     if idx < c.project_roots.len() {
                                         c.project_roots.remove(idx);
                                     }
@@ -1379,7 +1379,7 @@ impl DiskMonitorView {
                     .ghost()
                     .label("Reset preloaded")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.mutate_config(cx, true, move |c| {
+                        this.mutate_config(cx, move |c| {
                             c.targets = default_watch_targets();
                         });
                     }))
@@ -1394,7 +1394,7 @@ impl DiskMonitorView {
                             .checked(enabled)
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                 let val = *checked;
-                                this.mutate_config(cx, true, move |c| {
+                                this.mutate_config(cx, move |c| {
                                     if let Some(t) = c.targets.get_mut(idx) {
                                         t.enabled = val;
                                     }
@@ -1428,14 +1428,14 @@ impl DiskMonitorView {
                         SharedString::from(format!("th-dec-{idx}")),
                         SharedString::from(format!("th-inc-{idx}")),
                         cx.listener(move |this, _, _, cx| {
-                            this.mutate_config(cx, true, move |c| {
+                            this.mutate_config(cx, move |c| {
                                 if let Some(t) = c.targets.get_mut(idx) {
                                     t.threshold_gb = (t.threshold_gb - 1.0).max(0.5);
                                 }
                             });
                         }),
                         cx.listener(move |this, _, _, cx| {
-                            this.mutate_config(cx, true, move |c| {
+                            this.mutate_config(cx, move |c| {
                                 if let Some(t) = c.targets.get_mut(idx) {
                                     t.threshold_gb = (t.threshold_gb + 1.0).min(500.0);
                                 }
@@ -1450,7 +1450,7 @@ impl DiskMonitorView {
                                 .icon(IconName::Close)
                                 .tooltip("Remove target")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mutate_config(cx, true, move |c| {
+                                    this.mutate_config(cx, move |c| {
                                         if idx < c.targets.len() {
                                             c.targets.remove(idx);
                                         }

@@ -574,6 +574,43 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
     ]
 }
 
+/// What a settings change needs, so a change that does not alter what is measured does not
+/// cause a new scan. Notes and app settings (notifications, cooldown, background) need only
+/// a redraw, which always happens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangeEffect {
+    /// New measurements: project roots, scan depth, target paths or patterns, or a target
+    /// that is new or newly enabled.
+    pub scan: bool,
+    /// Same measurements, new classification: disk thresholds and watches, target
+    /// thresholds, names, disabled or removed targets.
+    pub reclassify: bool,
+    /// The scan interval changed.
+    pub reschedule: bool,
+}
+
+impl ChangeEffect {
+    pub fn between(old: &AppConfig, new: &AppConfig) -> Self {
+        let scan = old.project_roots != new.project_roots
+            || old.project_scan_max_depth != new.project_scan_max_depth
+            || new.targets.iter().filter(|t| t.enabled).any(|t| {
+                !old.targets
+                    .iter()
+                    .any(|o| o.id == t.id && o.enabled && o.kind == t.kind)
+            });
+        let reclassify = !scan
+            && (old.disk_warn_percent != new.disk_warn_percent
+                || old.disk_critical_percent != new.disk_critical_percent
+                || old.disks != new.disks
+                || old.targets != new.targets);
+        Self {
+            scan,
+            reclassify,
+            reschedule: old.scan_interval_minutes != new.scan_interval_minutes,
+        }
+    }
+}
+
 /// The result of [`update_config_at`]: the config as saved, the fingerprint of the saved
 /// file, and the value the edit returned.
 #[derive(Debug)]
@@ -884,5 +921,55 @@ targets = []
             assert!(ids.insert(t.id.clone()), "duplicate target id {}", t.id);
             assert!(t.threshold_gb > 0.0);
         }
+    }
+
+    #[test]
+    fn change_effect_scans_only_when_measurements_change() {
+        let old = AppConfig::with_presets(false);
+        let effect = |edit: &dyn Fn(&mut AppConfig)| {
+            let mut new = old.clone();
+            edit(&mut new);
+            ChangeEffect::between(&old, &new)
+        };
+        let none = ChangeEffect::default();
+        let reclassify = ChangeEffect { reclassify: true, ..none };
+        let scan = ChangeEffect { scan: true, ..none };
+
+        // Notes and app settings: redraw only.
+        assert_eq!(
+            effect(&|c| {
+                c.add_note(
+                    NoteSubject::target("rust-target"),
+                    NoteKind::Info,
+                    "t".into(),
+                    String::new(),
+                    "test".into(),
+                    false,
+                );
+            }),
+            none
+        );
+        assert_eq!(effect(&|c| c.desktop_notifications = !c.desktop_notifications), none);
+        assert_eq!(effect(&|c| c.alert_cooldown_minutes += 5), none);
+        // Interval: reschedule only.
+        assert_eq!(
+            effect(&|c| c.scan_interval_minutes += 1),
+            ChangeEffect { reschedule: true, ..none }
+        );
+        // Thresholds, watches, disabled or removed targets: reclassify.
+        assert_eq!(effect(&|c| c.disk_warn_percent -= 5), reclassify);
+        assert_eq!(effect(&|c| c.disk_settings_mut("/").enabled = false), reclassify);
+        assert_eq!(effect(&|c| c.targets[0].threshold_gb += 1.0), reclassify);
+        assert_eq!(effect(&|c| c.targets[0].enabled = false), reclassify);
+        assert_eq!(effect(&|c| { c.targets.remove(0); }), reclassify);
+        // Paths, depth, roots, newly enabled targets: scan.
+        assert_eq!(effect(&|c| c.project_roots.push("/tmp".into())), scan);
+        assert_eq!(effect(&|c| c.project_scan_max_depth += 1), scan);
+        let off = old.targets.iter().position(|t| !t.enabled).expect("a preset is off");
+        assert_eq!(effect(&|c| c.targets[off].enabled = true), scan);
+        assert_eq!(
+            effect(&|c| c.targets[0].kind = WatchKind::Paths { paths: vec!["/tmp".into()] }),
+            scan
+        );
     }
 }
