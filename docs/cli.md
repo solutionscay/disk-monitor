@@ -2,6 +2,8 @@
 
 `disk-monitor-cli` uses the same configuration and the same read-only scanner as the app. It gives a table for people and JSON for scripts and agents. Run `disk-monitor-cli --help`, `config --help` or `notes --help` for all options.
 
+To build the CLI only, without the desktop libraries of the app, run `cargo build --release --no-default-features --bin disk-monitor-cli`.
+
 ## Scan
 
 ```bash
@@ -21,6 +23,7 @@ If the app did no scan, `latest` does a new scan.
 disk-monitor-cli config status                     # paths and current settings
 disk-monitor-cli config init --presets --detect-roots
 disk-monitor-cli config set --disk-warn 80 --disk-critical 90
+disk-monitor-cli config set --target-notifications false   # only disks notify
 disk-monitor-cli config root add ~/code
 disk-monitor-cli config target disable xdg-cache
 disk-monitor-cli config target threshold rust-target 30

@@ -115,6 +115,8 @@ impl AlertEngine {
                 if target.match_count == 1 { "" } else { "s" },
                 top_hint
             );
+            // With target notifications off, the alert is kept in the history (shown as not
+            // notified) but is not sent.
             if let Some(ev) = self.record_alert(
                 key,
                 target.severity,
@@ -122,7 +124,8 @@ impl AlertEngine {
                 detail,
                 now,
                 cooldown,
-            ) {
+            ) && config.target_notifications
+            {
                 newly_emitted.push(ev);
             }
         }
@@ -213,6 +216,19 @@ impl AlertEngine {
             ev.notified = true;
         }
     }
+}
+
+/// The state the tray shows: the worst severity and the number of active alerts among the
+/// things that notify. With target notifications off, that is the disks only.
+pub fn tray_status(snapshot: &ScanSnapshot, config: &AppConfig) -> (Severity, usize) {
+    if config.target_notifications {
+        return (snapshot.worst_severity(), snapshot.active_alert_count());
+    }
+    let alerting = snapshot.disks.iter().filter(|d| d.severity != Severity::Ok);
+    (
+        alerting.clone().map(|d| d.severity).max().unwrap_or(Severity::Ok),
+        alerting.count(),
+    )
 }
 
 /// Bundle identifier used for macOS notifications (matches `Disk Monitor.app`).
@@ -376,5 +392,59 @@ mod tests {
 
         engine.mark_notified(&fired[0].id, fired[0].timestamp);
         assert!(engine.history()[0].notified);
+    }
+
+    /// With target notifications off, a target over its limit sends nothing and does not set
+    /// the tray state, but a disk over its warning threshold still does.
+    #[test]
+    fn target_notifications_off_leaves_only_disks() {
+        let snap = ScanSnapshot {
+            scanned_at: Local::now(),
+            duration_ms: 10,
+            disks: vec![DiskReport {
+                name: "/dev/nvme0n1".into(),
+                mount_point: "/".into(),
+                file_system: "ext4".into(),
+                total_bytes: 100,
+                available_bytes: 15,
+                used_bytes: 85,
+                used_percent: 85.0,
+                severity: Severity::Warning,
+                watched: true,
+                warn_percent: Some(80),
+                critical_percent: Some(90),
+            }],
+            targets: vec![TargetReport {
+                id: "rust-target".into(),
+                name: "Rust target/".into(),
+                category: "Build Artifacts".into(),
+                description: String::new(),
+                enabled: true,
+                total_bytes: 209 << 30,
+                threshold_bytes: 40 << 30,
+                threshold_gb: 40.0,
+                match_count: 7,
+                top_hits: Vec::new(),
+                severity: Severity::Critical,
+                unreadable_count: 0,
+                unreadable: Vec::new(),
+            }],
+            root_issues: Vec::new(),
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.target_notifications = false;
+        let mut engine = AlertEngine::new();
+        let fired = engine.evaluate(&snap, &cfg);
+        assert_eq!(fired.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["disk:/"]);
+        assert_eq!(tray_status(&snap, &cfg), (Severity::Warning, 1));
+        // The target alert is still in the history, not notified.
+        assert!(engine.history().iter().any(|e| e.id == "target:rust-target" && !e.notified));
+
+        // The default: targets notify and set the tray state too.
+        let cfg = AppConfig::default();
+        let fired = AlertEngine::new().evaluate(&snap, &cfg);
+        assert_eq!(fired.len(), 2);
+        assert_eq!(tray_status(&snap, &cfg), (Severity::Critical, 2));
     }
 }

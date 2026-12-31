@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
-use sysinfo::Disks;
+use sysinfo::{DiskRefreshKind, Disks};
 use walkdir::WalkDir;
 
 pub const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -66,6 +66,19 @@ pub enum ScanIssueKind {
     Other,
 }
 
+impl ScanIssueKind {
+    /// The kind of an I/O error, for the scan and the project root check alike.
+    fn of(err: &std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            // macOS privacy controls (TCC) deny with EPERM, which std maps to "other".
+            _ if err.raw_os_error() == Some(1) => Self::PermissionDenied,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// A path the scanner could not read. Its size is not included in the totals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanIssue {
@@ -88,39 +101,36 @@ struct IssueLog {
 }
 
 impl IssueLog {
+    /// Count an issue, and build its sample only while fewer than [`MAX_ISSUES_KEPT`] are
+    /// kept.
+    fn push_with(&mut self, sample: impl FnOnce() -> ScanIssue) {
+        self.count += 1;
+        if self.kept.len() < MAX_ISSUES_KEPT {
+            self.kept.push(sample());
+        }
+    }
+
     fn record_io(&mut self, path: &Path, err: &std::io::Error) {
-        let kind = match err.kind() {
-            std::io::ErrorKind::PermissionDenied => ScanIssueKind::PermissionDenied,
-            std::io::ErrorKind::NotFound => ScanIssueKind::NotFound,
-            // macOS privacy controls (TCC) deny with EPERM, which std maps to "other".
-            _ if err.raw_os_error() == Some(1) => ScanIssueKind::PermissionDenied,
-            _ => ScanIssueKind::Other,
-        };
+        let kind = ScanIssueKind::of(err);
         // A file that vanished mid-scan (caches churn) is not a problem worth reporting.
         if kind == ScanIssueKind::NotFound {
             return;
         }
-        self.count += 1;
-        if self.kept.len() < MAX_ISSUES_KEPT {
-            self.kept.push(ScanIssue {
-                path: path.to_path_buf(),
-                kind,
-                message: err.to_string(),
-                hint: permission_hint(path, kind, is_privacy_block(err)),
-            });
-        }
+        self.push_with(|| ScanIssue {
+            path: path.to_path_buf(),
+            kind,
+            message: err.to_string(),
+            hint: permission_hint(path, kind, is_privacy_block(err)),
+        });
     }
 
     fn record(&mut self, path: &Path, kind: ScanIssueKind, message: String, hint: Option<String>) {
-        self.count += 1;
-        if self.kept.len() < MAX_ISSUES_KEPT {
-            self.kept.push(ScanIssue {
-                path: path.to_path_buf(),
-                kind,
-                message,
-                hint,
-            });
-        }
+        self.push_with(|| ScanIssue {
+            path: path.to_path_buf(),
+            kind,
+            message,
+            hint,
+        });
     }
 
     fn record_walk(&mut self, fallback: &Path, err: &walkdir::Error) {
@@ -274,12 +284,13 @@ impl ScanSnapshot {
 
     /// Distinct fix-it hints across all unreadable paths, in first-seen order.
     pub fn permission_hints(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         self.root_issues
             .iter()
             .chain(self.targets.iter().filter(|t| t.enabled).flat_map(|t| &t.unreadable))
-            .filter_map(|i| i.hint.clone())
-            .filter(|h| seen.insert(h.clone()))
+            .filter_map(|i| i.hint.as_deref())
+            .filter(|h| seen.insert(h))
+            .map(str::to_string)
             .collect()
     }
 
@@ -314,9 +325,11 @@ pub fn save_latest_snapshot(snapshot: &ScanSnapshot) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
     }
-    let json =
-        serde_json::to_string_pretty(snapshot).map_err(|e| format!("serialize snapshot: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("write snapshot: {e}"))
+    // Stream the JSON to the file; the snapshot can be large.
+    let file = fs::File::create(&path).map_err(|e| format!("write snapshot: {e}"))?;
+    let mut out = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut out, snapshot).map_err(|e| format!("write snapshot: {e}"))?;
+    std::io::Write::flush(&mut out).map_err(|e| format!("write snapshot: {e}"))
 }
 
 pub fn load_latest_snapshot() -> Result<ScanSnapshot, String> {
@@ -326,12 +339,8 @@ pub fn load_latest_snapshot() -> Result<ScanSnapshot, String> {
     serde_json::from_str(&raw).map_err(|e| format!("parse cached snapshot: {e}"))
 }
 
-/// Run a full read-only scan of mounted disks and enabled watch targets (keeps top 5 hits/target).
-pub fn run_scan(config: &AppConfig) -> ScanSnapshot {
-    run_scan_with_options(config, ScanOptions::default())
-}
-
-/// Run a full read-only scan with configurable hit limits.
+/// Run a full read-only scan of mounted disks and enabled watch targets, with
+/// configurable hit limits.
 pub fn run_scan_with_options(config: &AppConfig, options: ScanOptions) -> ScanSnapshot {
     let start = Instant::now();
     let disks = scan_disks(config);
@@ -387,7 +396,8 @@ fn is_macos_system_volume(mount_point: &str) -> bool {
 }
 
 pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
-    let disks = Disks::new_with_refreshed_list();
+    // Space only: the scan uses no disk kind and no I/O counters (/proc/diskstats).
+    let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage());
     let mut seen_mounts = HashSet::new();
     let mut reports = Vec::new();
 
@@ -402,29 +412,50 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
             continue;
         }
 
-        let available = disk.available_space();
-        let used = total.saturating_sub(available);
-        let used_percent = (used as f64 / total as f64) * 100.0;
-
-        let mut report = DiskReport {
-            name: disk.name().to_string_lossy().to_string(),
-            mount_point: mount,
-            file_system: fs_type,
-            total_bytes: total,
-            available_bytes: available,
-            used_bytes: used,
-            used_percent,
-            severity: Severity::Ok,
-            watched: true,
-            warn_percent: None,
-            critical_percent: None,
-        };
-        classify_disk(&mut report, config);
-        reports.push(report);
+        reports.push(disk_report(
+            disk.name().to_string_lossy().to_string(),
+            mount,
+            fs_type,
+            total,
+            disk.available_space(),
+            config,
+        ));
     }
 
     sort_disks(&mut reports);
     reports
+}
+
+/// A disk's report from its measured size and free space, classified with the config.
+/// The live scan and demo mode both build disk reports here.
+pub fn disk_report(
+    name: String,
+    mount_point: String,
+    file_system: String,
+    total_bytes: u64,
+    available_bytes: u64,
+    config: &AppConfig,
+) -> DiskReport {
+    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    let mut report = DiskReport {
+        name,
+        mount_point,
+        file_system,
+        total_bytes,
+        available_bytes,
+        used_bytes,
+        used_percent: if total_bytes == 0 {
+            0.0
+        } else {
+            used_bytes as f64 / total_bytes as f64 * 100.0
+        },
+        severity: Severity::Ok,
+        watched: true,
+        warn_percent: None,
+        critical_percent: None,
+    };
+    classify_disk(&mut report, config);
+    report
 }
 
 /// Set a disk's watch, thresholds and severity from the config. Uses the measured
@@ -449,7 +480,8 @@ fn classify_disk(disk: &mut DiskReport, config: &AppConfig) {
     disk.critical_percent = Some(critical);
 }
 
-fn sort_disks(disks: &mut [DiskReport]) {
+/// The order of disks in a snapshot: worst first, then by mount point.
+pub fn sort_disks(disks: &mut [DiskReport]) {
     disks.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
@@ -468,13 +500,50 @@ fn target_severity(total_bytes: u64, threshold_bytes: u64) -> Severity {
     }
 }
 
-fn sort_targets(targets: &mut [TargetReport]) {
+/// The order of targets in a snapshot: enabled first, then worst, then largest.
+pub fn sort_targets(targets: &mut [TargetReport]) {
     targets.sort_by(|a, b| {
         b.enabled
             .cmp(&a.enabled)
             .then_with(|| b.severity.cmp(&a.severity))
             .then_with(|| b.total_bytes.cmp(&a.total_bytes))
     });
+}
+
+/// What a scan found for one enabled target.
+#[derive(Debug, Default)]
+pub struct TargetMeasurement {
+    /// The kept hits, largest first.
+    pub hits: Vec<TargetHit>,
+    /// Size and number of all hits, also those not kept.
+    pub total_bytes: u64,
+    pub match_count: usize,
+    pub unreadable_count: usize,
+    pub unreadable: Vec<ScanIssue>,
+}
+
+/// A target's report from its measurement, classified with its threshold. A disabled
+/// target gets an empty report. The live scan and demo mode both build reports here.
+pub fn target_report(target: &WatchTarget, measured: TargetMeasurement) -> TargetReport {
+    if !target.enabled {
+        return disabled_target_report(target);
+    }
+    let threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
+    TargetReport {
+        id: target.id.clone(),
+        name: target.name.clone(),
+        category: target.category.clone(),
+        description: target.description.clone(),
+        enabled: true,
+        total_bytes: measured.total_bytes,
+        threshold_bytes,
+        threshold_gb: target.threshold_gb,
+        match_count: measured.match_count,
+        top_hits: measured.hits,
+        severity: target_severity(measured.total_bytes, threshold_bytes),
+        unreadable_count: measured.unreadable_count,
+        unreadable: measured.unreadable,
+    }
 }
 
 fn disabled_target_report(target: &WatchTarget) -> TargetReport {
@@ -545,12 +614,8 @@ fn resolve_project_roots(config: &AppConfig) -> (Vec<PathBuf>, Vec<ScanIssue>) {
         match fs::read_dir(&path) {
             Ok(_) => roots.push(path),
             Err(err) => {
-                let kind = match err.kind() {
-                    std::io::ErrorKind::NotFound => ScanIssueKind::NotFound,
-                    std::io::ErrorKind::PermissionDenied => ScanIssueKind::PermissionDenied,
-                    _ if err.raw_os_error() == Some(1) => ScanIssueKind::PermissionDenied,
-                    _ => ScanIssueKind::Other,
-                };
+                // A missing root stays visible, unlike a file that vanished mid-scan.
+                let kind = ScanIssueKind::of(&err);
                 issues.push(ScanIssue {
                     hint: permission_hint(&path, kind, is_privacy_block(&err)).or_else(|| {
                         (kind == ScanIssueKind::NotFound).then(|| {
@@ -566,11 +631,6 @@ fn resolve_project_roots(config: &AppConfig) -> (Vec<PathBuf>, Vec<ScanIssue>) {
         }
     }
     (roots, issues)
-}
-
-pub fn scan_targets_with_options(config: &AppConfig, options: ScanOptions) -> Vec<TargetReport> {
-    let (roots, _) = resolve_project_roots(config);
-    scan_targets_in_roots(config, &roots, options)
 }
 
 fn scan_targets_in_roots(
@@ -589,7 +649,12 @@ fn scan_targets_in_roots(
             WatchKind::Paths { .. } => None,
         })
         .collect();
-    let mut found = discover_patterns(roots, &pattern_targets, config.project_scan_max_depth);
+    let mut found = discover_patterns(
+        roots,
+        &pattern_targets,
+        config.project_scan_max_depth,
+        options.max_hits_per_target,
+    );
 
     let mut reports: Vec<TargetReport> = config
         .targets
@@ -611,46 +676,35 @@ fn scan_single_target(
     pattern_result: Option<PatternResult>,
     max_hits: Option<usize>,
 ) -> TargetReport {
-    let threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
     if !target.enabled {
         return disabled_target_report(target);
     }
 
-    let (mut hits, issues) = match &target.kind {
+    let (collector, issues) = match &target.kind {
         WatchKind::Paths { paths } => {
             let mut issues = IssueLog::default();
-            (scan_explicit_paths(paths, &mut issues), issues)
+            let mut collector = HitCollector::new(max_hits);
+            for hit in scan_explicit_paths(paths, &mut issues) {
+                collector.push(hit);
+            }
+            (collector, issues)
         }
         WatchKind::ProjectPattern { .. } => {
-            let r = pattern_result.unwrap_or_default();
+            let r = pattern_result.unwrap_or_else(|| PatternResult::new(max_hits));
             (r.hits, r.issues)
         }
     };
-
-    hits.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    let total_bytes: u64 = hits.iter().map(|h| h.bytes).sum();
-    let match_count = hits.len();
-    if let Some(limit) = max_hits {
-        hits.truncate(limit);
-    }
-
-    let severity = target_severity(total_bytes, threshold_bytes);
-
-    TargetReport {
-        id: target.id.clone(),
-        name: target.name.clone(),
-        category: target.category.clone(),
-        description: target.description.clone(),
-        enabled: true,
-        total_bytes,
-        threshold_bytes,
-        threshold_gb: target.threshold_gb,
-        match_count,
-        top_hits: hits,
-        severity,
-        unreadable_count: issues.count,
-        unreadable: issues.kept,
-    }
+    let (hits, total_bytes, match_count) = collector.finish();
+    target_report(
+        target,
+        TargetMeasurement {
+            hits,
+            total_bytes,
+            match_count,
+            unreadable_count: issues.count,
+            unreadable: issues.kept,
+        },
+    )
 }
 
 fn scan_explicit_paths(paths: &[String], issues: &mut IssueLog) -> Vec<TargetHit> {
@@ -792,11 +846,112 @@ pub fn apply_docker_cache(
     changed
 }
 
+/// One hit in a [`HitCollector`]'s heap: ordered by size, then by discovery order with the
+/// earlier hit ranked higher, so a later hit of equal size never pushes out an earlier one.
+#[derive(Debug)]
+struct RankedHit {
+    seq: u64,
+    hit: TargetHit,
+}
+
+impl Ord for RankedHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.hit
+            .bytes
+            .cmp(&other.hit.bytes)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+impl PartialOrd for RankedHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for RankedHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for RankedHit {}
+
+/// Collects a target's hits: the total size and count of all of them, and only the largest
+/// `limit` hits themselves (all of them without a limit). Equal sizes keep discovery order.
+#[derive(Debug, Default)]
+struct HitCollector {
+    limit: Option<usize>,
+    total: u64,
+    count: usize,
+    next_seq: u64,
+    /// Without a limit: every hit, in discovery order.
+    all: Vec<TargetHit>,
+    /// With a limit: the largest hits so far, smallest on top.
+    top: std::collections::BinaryHeap<std::cmp::Reverse<RankedHit>>,
+}
+
+impl HitCollector {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit,
+            ..Default::default()
+        }
+    }
+
+    fn push(&mut self, hit: TargetHit) {
+        self.total = self.total.saturating_add(hit.bytes);
+        self.count += 1;
+        let Some(limit) = self.limit else {
+            self.all.push(hit);
+            return;
+        };
+        if limit == 0 {
+            return;
+        }
+        let ranked = RankedHit {
+            seq: self.next_seq,
+            hit,
+        };
+        self.next_seq += 1;
+        if self.top.len() < limit {
+            self.top.push(std::cmp::Reverse(ranked));
+        } else if self.top.peek().is_some_and(|smallest| ranked > smallest.0) {
+            self.top.pop();
+            self.top.push(std::cmp::Reverse(ranked));
+        }
+    }
+
+    /// The kept hits, largest first (equal sizes in discovery order), the total size and
+    /// the number of all hits.
+    fn finish(self) -> (Vec<TargetHit>, u64, usize) {
+        let hits = match self.limit {
+            None => {
+                let mut all = self.all;
+                all.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                all
+            }
+            Some(_) => {
+                let mut top: Vec<RankedHit> = self.top.into_iter().map(|r| r.0).collect();
+                top.sort_by(|a, b| b.cmp(a));
+                top.into_iter().map(|r| r.hit).collect()
+            }
+        };
+        (hits, self.total, self.count)
+    }
+}
+
 /// The matches and unreadable paths of one pattern target.
 #[derive(Debug, Default)]
 struct PatternResult {
-    hits: Vec<TargetHit>,
+    hits: HitCollector,
     issues: IssueLog,
+}
+
+impl PatternResult {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            hits: HitCollector::new(limit),
+            issues: IssueLog::default(),
+        }
+    }
 }
 
 /// Find the directories of all pattern targets in one depth-limited walk per root.
@@ -811,9 +966,12 @@ fn discover_patterns(
     roots: &[PathBuf],
     targets: &[(usize, &[String])],
     max_depth: usize,
+    max_hits: Option<usize>,
 ) -> Vec<(usize, PatternResult)> {
-    let mut results: Vec<(usize, PatternResult)> =
-        targets.iter().map(|(i, _)| (*i, PatternResult::default())).collect();
+    let mut results: Vec<(usize, PatternResult)> = targets
+        .iter()
+        .map(|(i, _)| (*i, PatternResult::new(max_hits)))
+        .collect();
     // A u64 mask holds 64 targets; more than that run in groups.
     for (group_no, group) in targets.chunks(64).enumerate() {
         let base = group_no * 64;
@@ -899,13 +1057,8 @@ fn discover_patterns(
     results
 }
 
-/// Recursively sum file sizes and find the newest modification time inside `path`
-/// without following symlinks.
-pub fn dir_size_and_mtime(path: &Path) -> (u64, Option<DateTime<Local>>) {
-    measure_dir(path, &mut IssueLog::default())
-}
-
-/// [`dir_size_and_mtime`] that records every entry it cannot read in `issues`.
+/// Recursively sum file sizes and find the newest modification time inside `path`,
+/// without following symlinks. Records every entry it cannot read in `issues`.
 fn measure_dir(path: &Path, issues: &mut IssueLog) -> (u64, Option<DateTime<Local>>) {
     if path.is_file() {
         return match fs::symlink_metadata(path) {
@@ -1029,7 +1182,7 @@ mod tests {
         drop(f);
         fs::write(base.join("real.bin"), vec![1u8; 64 * 1024]).unwrap();
 
-        let (bytes, _) = dir_size_and_mtime(&base);
+        let (bytes, _) = measure_dir(&base, &mut IssueLog::default());
         let _ = fs::remove_dir_all(&base);
         assert!(bytes >= 64 * 1024, "real data counted: {bytes}");
         assert!(bytes < 16 * 1024 * 1024, "sparse file counted at apparent size: {bytes}");
@@ -1209,7 +1362,7 @@ mod tests {
         };
         let mut config = AppConfig::default();
         config.targets = vec![target("t", true, 1.0), target("off", false, 1.0)];
-        let mut snap = run_scan(&config);
+        let mut snap = run_scan_with_options(&config, ScanOptions::default());
         let bytes = snap.targets.iter().find(|t| t.id == "t").unwrap().total_bytes;
         assert!(bytes > 0);
 
@@ -1265,7 +1418,7 @@ mod tests {
                 paths: vec![dir.display().to_string(), DOCKER_ROOT.into()],
             },
         }];
-        let mut snap = run_scan(&config);
+        let mut snap = run_scan_with_options(&config, ScanOptions::default());
         let local = |s: &ScanSnapshot| {
             s.targets[0].top_hits.iter().filter(|h| h.source.is_none()).map(|h| h.bytes).sum::<u64>()
         };
@@ -1393,11 +1546,11 @@ mod tests {
         let py = names(&[".venv", "__pycache__"]);
         let targets: Vec<(usize, &[String])> = vec![(0, &rust), (1, &node), (2, &py)];
         let roots = vec![root.clone(), root.join("rs")]; // overlapping roots: dedup
-        let new = discover_patterns(&roots, &targets, 4);
+        let new = discover_patterns(&roots, &targets, 4, None);
         for (ix, dirs) in [(0usize, &rust), (1, &node), (2, &py)] {
             let mut old_issues = IssueLog::default();
             let mut old = scan_project_patterns(&roots, dirs, 4, &mut old_issues);
-            let mut got = new.iter().find(|(i, _)| *i == ix).unwrap().1.hits.clone();
+            let mut got = new.iter().find(|(i, _)| *i == ix).unwrap().1.hits.all.clone();
             old.sort_by(|a, b| a.path.cmp(&b.path));
             got.sort_by(|a, b| a.path.cmp(&b.path));
             let paths = |h: &[TargetHit]| h.iter().map(|h| (h.path.clone(), h.bytes)).collect::<Vec<_>>();
@@ -1408,11 +1561,40 @@ mod tests {
             assert_eq!(ip(issues), ip(&old_issues), "target {ix} issue paths");
         }
         // The nested target inside node_modules is found for the rust target.
-        let rust_hits = &new.iter().find(|(i, _)| *i == 0).unwrap().1.hits;
+        let rust_hits = &new.iter().find(|(i, _)| *i == 0).unwrap().1.hits.all;
         assert!(rust_hits.iter().any(|h| h.path.ends_with("node_modules/pkg/target")));
         assert!(!rust_hits.iter().any(|h| h.path.components().any(|c| c.as_os_str() == ".git")));
 
         fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Review finding 9: with a limit, the collector keeps only the largest hits, but the
+    /// result is the same as sorting all hits and cutting the list, ties included.
+    #[test]
+    fn bounded_hits_match_sort_and_truncate() {
+        let hit = |n: usize, bytes: u64| TargetHit {
+            path: PathBuf::from(format!("/p{n}")),
+            bytes,
+            modified_at: None,
+            source: None,
+            measured_at: None,
+        };
+        // Sizes with many ties, in a scrambled order.
+        let sizes: Vec<u64> = (0..200).map(|n| ((n * 7919) % 13) as u64 * 100 + 1).collect();
+        let mut all: Vec<TargetHit> = sizes.iter().enumerate().map(|(n, &b)| hit(n, b)).collect();
+        let total: u64 = sizes.iter().sum();
+        all.sort_by(|a, b| b.bytes.cmp(&a.bytes)); // stable: ties keep discovery order
+        for limit in [None, Some(0), Some(1), Some(5), Some(25), Some(500)] {
+            let mut c = HitCollector::new(limit);
+            for (n, &b) in sizes.iter().enumerate() {
+                c.push(hit(n, b));
+            }
+            let (kept, t, count) = c.finish();
+            let want: Vec<_> = all.iter().take(limit.unwrap_or(usize::MAX)).map(|h| &h.path).collect();
+            let got: Vec<_> = kept.iter().map(|h| &h.path).collect();
+            assert_eq!(got, want, "limit {limit:?}");
+            assert_eq!((t, count), (total, sizes.len()), "limit {limit:?}");
+        }
     }
 }

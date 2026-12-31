@@ -13,15 +13,17 @@ APP="$HOME/Applications/Disk Monitor.app"
 OUT="$REPO/docs/screenshots"
 BIN_PATTERN="Disk Monitor.app/Contents/MacOS/disk-monitor"
 
-if [[ "${1:-}" != "--no-install" ]]; then
-  "$REPO/scripts/install-macos.sh" >/dev/null
-fi
-mkdir -p "$OUT"
-
+# Check before installing: install-macos.sh stops a running Disk Monitor, so after it this
+# check would always pass and the user's app would be gone without a word.
 if pgrep -f "$BIN_PATTERN" >/dev/null; then
   echo "Quit the running Disk Monitor first (it would be restarted in demo mode)." >&2
   exit 1
 fi
+
+if [[ "${1:-}" != "--no-install" ]]; then
+  "$REPO/scripts/install-macos.sh" >/dev/null
+fi
+mkdir -p "$OUT"
 
 shot() {
   local name="$1"; shift

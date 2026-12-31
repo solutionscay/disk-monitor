@@ -43,6 +43,8 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$PREFIX/$APP_NAME.app"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -1)"
 
+# The release profile strips symbols, so the binary is stripped before codesign below.
+# Stripping after signing would break the signature.
 echo "==> Building and installing binaries (cargo install)"
 cargo install --path "$REPO" --locked --quiet
 
