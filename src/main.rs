@@ -2,7 +2,7 @@ mod alerts;
 mod tray;
 mod ui;
 
-use alerts::AlertEngine;
+use alerts::{AlertEngine, AlertEvent};
 use disk_monitor::config::AppConfig;
 use disk_monitor::scanner::{
     ScanOptions, ScanSnapshot, Severity, format_bytes, run_scan_with_options, save_latest_snapshot,
@@ -43,7 +43,8 @@ fn main() {
         generation: generation.clone(),
     }));
 
-    spawn_background_scanner(shared.clone(), scan_rx);
+    let notify_tx = spawn_notifier(shared.clone());
+    spawn_background_scanner(shared.clone(), scan_rx, notify_tx);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -171,7 +172,34 @@ fn open_monitor_window(
     .detach();
 }
 
-fn spawn_background_scanner(shared: Arc<Mutex<SharedMonitor>>, scan_rx: mpsc::Receiver<()>) {
+/// Delivers desktop notifications on a dedicated thread so a slow or blocked notification
+/// backend (for example a macOS system dialog) can never hold the shared state lock or stall
+/// the scanner and the UI.
+fn spawn_notifier(shared: Arc<Mutex<SharedMonitor>>) -> mpsc::Sender<AlertEvent> {
+    let (tx, rx) = mpsc::channel::<AlertEvent>();
+    thread::Builder::new()
+        .name("disk-monitor-notifier".into())
+        .spawn(move || {
+            alerts::init_desktop_notifications();
+            for event in rx {
+                // No lock is held while the notification is shown.
+                let shown =
+                    alerts::send_desktop_notification(&event.title, &event.detail, event.severity);
+                if shown && let Ok(mut guard) = shared.lock() {
+                    guard.alerts.mark_notified(&event.id, event.timestamp);
+                    guard.bump();
+                }
+            }
+        })
+        .expect("failed to spawn notifier thread");
+    tx
+}
+
+fn spawn_background_scanner(
+    shared: Arc<Mutex<SharedMonitor>>,
+    scan_rx: mpsc::Receiver<()>,
+    notify_tx: mpsc::Sender<AlertEvent>,
+) {
     thread::Builder::new()
         .name("disk-monitor-scanner".into())
         .spawn(move || loop {
@@ -190,16 +218,26 @@ fn spawn_background_scanner(shared: Arc<Mutex<SharedMonitor>>, scan_rx: mpsc::Re
             );
             let _ = save_latest_snapshot(&snapshot);
 
-            {
+            let to_notify = {
                 let mut guard = shared.lock().unwrap();
                 let state = &mut *guard;
-                state.alerts.evaluate(&snapshot, &state.config);
+                let fired = state.alerts.evaluate(&snapshot, &state.config);
                 if let Some(tray) = &state.tray {
                     tray.update(format_tray_summary(&snapshot), snapshot.worst_severity());
                 }
                 state.snapshot = Some(snapshot);
                 state.scanning = false;
                 state.bump();
+                if state.config.desktop_notifications {
+                    fired
+                } else {
+                    Vec::new()
+                }
+            };
+
+            // Hand notifications off only after the shared lock is released.
+            for event in to_notify {
+                let _ = notify_tx.send(event);
             }
 
             let wait_secs = shared
