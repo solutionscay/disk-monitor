@@ -15,7 +15,7 @@ use std::fs;
 use std::process;
 
 #[derive(Serialize)]
-struct CliReport {
+struct CliReport<'a> {
     source: &'static str,
     configured: bool,
     scanned_at: DateTime<Local>,
@@ -23,8 +23,8 @@ struct CliReport {
     config_path: String,
     project_roots: Vec<String>,
     summary: CliSummary,
-    disks: Vec<CliDisk>,
-    targets: Vec<CliTarget>,
+    disks: Vec<CliDisk<'a>>,
+    targets: Vec<CliTarget<'a>>,
     /// Project roots that are missing or cannot be read.
     root_issues: Vec<CliIssue>,
 }
@@ -65,7 +65,7 @@ struct CliSummary {
 }
 
 #[derive(Serialize)]
-struct CliDisk {
+struct CliDisk<'a> {
     name: String,
     mount_point: String,
     file_system: String,
@@ -81,11 +81,11 @@ struct CliDisk {
     watched: bool,
     warn_percent: Option<u8>,
     critical_percent: Option<u8>,
-    notes: Vec<Note>,
+    notes: Vec<&'a Note>,
 }
 
 #[derive(Serialize)]
-struct CliTarget {
+struct CliTarget<'a> {
     id: String,
     name: String,
     category: String,
@@ -100,7 +100,7 @@ struct CliTarget {
     hits: Vec<CliHit>,
     unreadable_count: usize,
     unreadable: Vec<CliIssue>,
-    notes: Vec<Note>,
+    notes: Vec<&'a Note>,
 }
 
 #[derive(Serialize)]
@@ -138,7 +138,7 @@ fn main() {
     let json = has_flag(&args, "--json") || has_flag(&args, "-j");
 
     match subcmd {
-        "scan" => {
+        "scan" | "latest" => {
             let alerts_only = has_flag(&args, "--alerts-only");
             let include_disabled = has_flag(&args, "--all");
             let limit = parse_usize_flag(&args, "--limit");
@@ -146,54 +146,15 @@ fn main() {
             let config = AppConfig::load();
             // The Docker size comes from a cache that the app keeps fresh. This flag measures
             // it now instead; that can take many seconds.
-            if has_flag(&args, "--docker-refresh") {
+            if subcmd == "scan" && has_flag(&args, "--docker-refresh") {
                 disk_monitor::docker::refresh_now();
             }
-            let snapshot = run_scan_with_options(
-                &config,
-                ScanOptions {
-                    max_hits_per_target: limit,
-                },
-            );
-            let _ = save_latest_snapshot(&snapshot);
-            emit_snapshot(
-                "live_scan",
-                configured,
-                &snapshot,
-                &config,
-                json,
-                alerts_only,
-                include_disabled,
-            );
-        }
-        "latest" => {
-            let alerts_only = has_flag(&args, "--alerts-only");
-            let include_disabled = has_flag(&args, "--all");
-            let limit = parse_usize_flag(&args, "--limit");
-            let configured = AppConfig::is_configured();
-            let config = AppConfig::load();
-            let (source, snapshot) = match load_latest_snapshot() {
-                Ok(snap) => ("cached_snapshot", snap),
-                Err(_) => {
-                    let snap = run_scan_with_options(
-                        &config,
-                        ScanOptions {
-                            max_hits_per_target: limit,
-                        },
-                    );
-                    let _ = save_latest_snapshot(&snap);
-                    ("live_scan_fallback", snap)
-                }
-            };
-            emit_snapshot(
-                source,
-                configured,
-                &snapshot,
-                &config,
-                json,
-                alerts_only,
-                include_disabled,
-            );
+            let (source, snapshot) = snapshot_for(subcmd == "latest", &config, limit);
+            if json {
+                emit_snapshot_json(source, configured, &snapshot, &config, alerts_only, include_disabled);
+            } else {
+                print_text_report(source, configured, &snapshot, &config, alerts_only, include_disabled);
+            }
         }
         "targets" => {
             let configured = AppConfig::is_configured();
@@ -792,12 +753,12 @@ fn parse_bool_flag(args: &[String], flag: &str) -> Option<bool> {
     })
 }
 
-fn emit_snapshot(
+/// Print the full JSON report, streamed to a buffered stdout.
+fn emit_snapshot_json(
     source: &'static str,
     configured: bool,
     snapshot: &ScanSnapshot,
     config: &AppConfig,
-    json: bool,
     alerts_only: bool,
     include_disabled: bool,
 ) {
@@ -821,7 +782,7 @@ fn emit_snapshot(
             watched: d.watched,
             warn_percent: d.warn_percent,
             critical_percent: d.critical_percent,
-            notes: owned_notes(config, &NoteSubject::disk(&d.mount_point)),
+            notes: config.notes_for(&NoteSubject::disk(&d.mount_point)),
         })
         .collect();
 
@@ -860,7 +821,7 @@ fn emit_snapshot(
                 .collect(),
             unreadable_count: t.unreadable_count,
             unreadable: t.unreadable.iter().map(CliIssue::from).collect(),
-            notes: owned_notes(config, &NoteSubject::target(&t.id)),
+            notes: config.notes_for(&NoteSubject::target(&t.id)),
         })
         .collect();
 
@@ -892,53 +853,100 @@ fn emit_snapshot(
         root_issues: snapshot.root_issues.iter().map(CliIssue::from).collect(),
     };
 
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
-    } else {
-        print_human_report(&report);
-    }
+    print_json(&report);
 }
 
-fn print_human_report(report: &CliReport) {
+/// The scan snapshot for `scan` (a fresh scan) or `latest` (the cached snapshot, or a fresh
+/// scan if there is none). A fresh scan is saved as the latest snapshot.
+fn snapshot_for(
+    cached: bool,
+    config: &AppConfig,
+    limit: Option<usize>,
+) -> (&'static str, ScanSnapshot) {
+    if cached && let Ok(snap) = load_latest_snapshot() {
+        return ("cached_snapshot", snap);
+    }
+    let snap = run_scan_with_options(
+        config,
+        ScanOptions {
+            max_hits_per_target: limit,
+        },
+    );
+    let _ = save_latest_snapshot(&snap);
+    (if cached { "live_scan_fallback" } else { "live_scan" }, snap)
+}
+
+/// Write `value` as pretty JSON to a buffered stdout, with a final newline.
+fn print_json(value: &impl Serialize) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    if serde_json::to_writer_pretty(&mut out, value).is_ok() {
+        let _ = writeln!(out);
+    }
+    let _ = out.flush();
+}
+
+/// How many of a target's largest paths the text report shows.
+const TEXT_HITS: usize = 5;
+
+/// The text report. It formats only what it prints: five paths per target, and note
+/// counts without copying the notes.
+fn print_text_report(
+    source: &'static str,
+    configured: bool,
+    snapshot: &ScanSnapshot,
+    config: &AppConfig,
+    alerts_only: bool,
+    include_disabled: bool,
+) {
+    let now = Local::now();
+    let note_count = |subject: &NoteSubject| config.notes.iter().filter(|n| &n.subject == subject).count();
     println!(
         "Disk Monitor ({}) — scanned {} ({} ms) | alerts: {} | watched total: {}{}",
-        report.source,
-        report.scanned_at.format("%Y-%m-%d %H:%M:%S"),
-        report.duration_ms,
-        report.summary.active_alert_count,
-        report.summary.total_watched_human,
-        if report.configured {
-            ""
-        } else {
-            " [UNCONFIGURED]"
-        }
+        source,
+        snapshot.scanned_at.format("%Y-%m-%d %H:%M:%S"),
+        snapshot.duration_ms,
+        snapshot.active_alert_count(),
+        format_bytes(snapshot.total_watched_bytes()),
+        if configured { "" } else { " [UNCONFIGURED]" }
     );
 
     println!("\nMOUNTED DISKS");
-    for d in &report.disks {
+    for d in snapshot.disks.iter().filter(|d| !alerts_only || d.severity != Severity::Ok) {
+        let subject = NoteSubject::disk(&d.mount_point);
         println!(
             "  [{:<8}] {:<24} {:>5.1}%  {:>9} used / {:>9} total ({:>9} free)  {}{}",
             if d.watched { sev_str(d.severity) } else { "OFF" },
             d.mount_point,
-            d.used_percent,
-            d.used_human,
-            d.total_human,
-            d.available_human,
+            (d.used_percent * 10.0).round() / 10.0,
+            format_bytes(d.used_bytes),
+            format_bytes(d.total_bytes),
+            format_bytes(d.available_bytes),
             d.file_system,
-            note_suffix(&d.notes)
+            note_suffix(note_count(&subject))
         );
         if !d.watched
-            && let Some(reason) = d.notes.iter().find(|n| n.kind == NoteKind::Decision)
+            && let Some(reason) = config
+                .notes_for(&subject)
+                .into_iter()
+                .find(|n| n.kind == NoteKind::Decision)
         {
             println!("      watch off: {}", reason.title);
         }
     }
 
+    let targets: Vec<_> = snapshot
+        .targets
+        .iter()
+        .filter(|t| include_disabled || t.enabled)
+        .filter(|t| !alerts_only || t.severity != Severity::Ok)
+        .collect();
     println!("\nWATCH TARGETS (read-only)");
-    if report.targets.is_empty() {
+    if targets.is_empty() {
         println!("  (no watch targets configured; run `disk-monitor-cli config status`)");
     }
-    for t in &report.targets {
+    for t in targets {
         if t.total_bytes == 0 && t.severity == Severity::Ok && t.unreadable_count == 0 {
             continue;
         }
@@ -946,13 +954,13 @@ fn print_human_report(report: &CliReport) {
             "  [{:<8}] {:<24} {:>9}  (limit {:>4.1} GB, {} match{}){}",
             sev_str(t.severity),
             t.name,
-            t.total_human,
+            format_bytes(t.total_bytes),
             t.threshold_gb,
             t.match_count,
             if t.match_count == 1 { "" } else { "es" },
-            note_suffix(&t.notes)
+            note_suffix(note_count(&NoteSubject::target(&t.id)))
         );
-        for h in t.hits.iter().take(5) {
+        for h in t.top_hits.iter().take(TEXT_HITS) {
             if let Some(source) = &h.source {
                 let age = h
                     .measured_at
@@ -960,15 +968,21 @@ fn print_human_report(report: &CliReport) {
                     .unwrap_or_else(|| "unknown".into());
                 println!(
                     "      {:>9}  {}  (from {source}, measured {age})",
-                    h.human, h.display_path
+                    format_bytes(h.bytes),
+                    display_path(&h.path)
                 );
                 continue;
             }
             let age = h
-                .age_days
-                .map(|d| format!("{d}d ago"))
+                .modified_at
+                .map(|m| format!("{}d ago", now.signed_duration_since(m).num_days().max(0)))
                 .unwrap_or_else(|| "unknown".into());
-            println!("      {:>9}  ({:<8})  {}", h.human, age, h.display_path);
+            println!(
+                "      {:>9}  ({:<8})  {}",
+                format_bytes(h.bytes),
+                age,
+                display_path(&h.path)
+            );
         }
         // A size from another tool (Docker) that is missing or old: say why.
         for i in t.unreadable.iter().filter(|i| i.kind == ScanIssueKind::Other) {
@@ -981,29 +995,26 @@ fn print_human_report(report: &CliReport) {
                 if t.unreadable_count == 1 { "" } else { "s" },
                 t.unreadable
                     .first()
-                    .map(|i| i.display_path.as_str())
-                    .unwrap_or("?")
+                    .map(|i| display_path(&i.path))
+                    .unwrap_or_else(|| "?".into())
             );
         }
     }
 
-    if !report.root_issues.is_empty() || report.summary.unreadable_count > 0 {
-        println!("\nUNREADABLE PATHS ({})", report.summary.unreadable_count);
-        for i in &report.root_issues {
-            println!("  project root {}: {}", i.display_path, i.message);
+    let unreadable = snapshot.unreadable_count();
+    if !snapshot.root_issues.is_empty() || unreadable > 0 {
+        println!("\nUNREADABLE PATHS ({unreadable})");
+        for i in &snapshot.root_issues {
+            println!("  project root {}: {}", display_path(&i.path), i.message);
         }
-        for hint in &report.summary.permission_hints {
+        for hint in snapshot.permission_hints() {
             println!("  -> {hint}");
         }
     }
 }
 
-fn owned_notes(config: &AppConfig, subject: &NoteSubject) -> Vec<Note> {
-    config.notes_for(subject).into_iter().cloned().collect()
-}
-
-fn note_suffix(notes: &[Note]) -> String {
-    match notes.len() {
+fn note_suffix(count: usize) -> String {
+    match count {
         0 => String::new(),
         1 => "  [1 note]".to_string(),
         n => format!("  [{n} notes]"),
@@ -1205,7 +1216,7 @@ fn handle_disk_cmd(args: &[String], json: bool) {
                         "warn_percent": d.warn_percent,
                         "critical_percent": d.critical_percent,
                         "used_percent": (d.used_percent * 10.0).round() / 10.0,
-                        "notes": owned_notes(&cfg, &NoteSubject::disk(&d.mount_point)),
+                        "notes": cfg.notes_for(&NoteSubject::disk(&d.mount_point)),
                     })
                 })
                 .collect();
@@ -1220,7 +1231,7 @@ fn handle_disk_cmd(args: &[String], json: bool) {
                     d.warn_percent.unwrap_or(cfg.disk_warn_percent),
                     d.critical_percent.unwrap_or(cfg.disk_critical_percent),
                     d.used_percent,
-                    note_suffix(&owned_notes(&cfg, &NoteSubject::disk(&d.mount_point)))
+                    note_suffix(cfg.notes_for(&NoteSubject::disk(&d.mount_point)).len())
                 );
             }
         }

@@ -325,9 +325,11 @@ pub fn save_latest_snapshot(snapshot: &ScanSnapshot) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
     }
-    let json =
-        serde_json::to_string_pretty(snapshot).map_err(|e| format!("serialize snapshot: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("write snapshot: {e}"))
+    // Stream the JSON to the file; the snapshot can be large.
+    let file = fs::File::create(&path).map_err(|e| format!("write snapshot: {e}"))?;
+    let mut out = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut out, snapshot).map_err(|e| format!("write snapshot: {e}"))?;
+    std::io::Write::flush(&mut out).map_err(|e| format!("write snapshot: {e}"))
 }
 
 pub fn load_latest_snapshot() -> Result<ScanSnapshot, String> {
