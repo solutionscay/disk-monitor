@@ -101,17 +101,51 @@ impl SharedMonitor {
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn save_config(&mut self) {
+    /// Apply a settings change from the window and save it.
+    ///
+    /// Under the config file lock, the change is applied on top of the file as it is on disk
+    /// now, so an edit by the CLI or an agent is never written over. If the file cannot be
+    /// read or parsed, nothing is saved and the window shows the error.
+    pub fn apply_config_change(&mut self, f: impl FnOnce(&mut AppConfig)) -> bool {
         if self.demo {
+            f(&mut self.config);
             self.bump();
-            return;
+            return true;
         }
-        match self.config.save() {
-            Ok(()) => self.status_message = None,
-            Err(err) => self.status_message = Some(format!("Config save failed: {err}")),
+        self.apply_config_change_at(&config_path(), f)
+    }
+
+    fn apply_config_change_at(
+        &mut self,
+        path: &std::path::Path,
+        f: impl FnOnce(&mut AppConfig),
+    ) -> bool {
+        let _lock = disk_monitor::config::lock_config_file(path);
+        match AppConfig::try_load_existing_from(path) {
+            Ok(Some(cfg)) => self.config = cfg,
+            // No file: build on the settings in memory and create it.
+            Ok(None) => {}
+            Err(err) => {
+                self.status_message =
+                    Some(format!("Change not saved. Fix config.toml first: {err}"));
+                self.bump();
+                return false;
+            }
         }
-        self.config_fingerprint = ConfigFingerprint::of(&config_path());
+        f(&mut self.config);
+        let saved = match self.config.save_to(path) {
+            Ok(()) => {
+                self.status_message = None;
+                true
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Config save failed: {err}"));
+                false
+            }
+        };
+        self.config_fingerprint = ConfigFingerprint::of(path);
         self.bump();
+        saved
     }
 
     /// Reload `config.toml` if another process (the CLI, an agent) changed it since it was
@@ -263,12 +297,7 @@ impl DiskMonitorView {
         F: FnOnce(&mut AppConfig),
     {
         if let Ok(mut guard) = self.shared.lock() {
-            // Apply the edit on top of the newest file, so a change made by the CLI or an
-            // agent since the last reload is never overwritten by stale settings.
-            guard.reload_config_if_changed();
-            f(&mut guard.config);
-            guard.save_config();
-            if trigger_rescan {
+            if guard.apply_config_change(f) && trigger_rescan {
                 guard.trigger_scan();
             }
         }
@@ -1983,6 +2012,44 @@ mod tests {
             config_fingerprint: fingerprint,
             demo: false,
         }
+    }
+
+    #[test]
+    fn window_change_keeps_a_cli_change_made_since_the_last_reload() {
+        let dir = std::env::temp_dir().join(format!("disk-monitor-apply-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        AppConfig::with_presets(false).save_to(&path).unwrap();
+        let mut shared = monitor(
+            AppConfig::try_load_existing_from(&path).unwrap().unwrap(),
+            ConfigFingerprint::of(&path),
+        );
+
+        // The CLI adds a note. The window has not reloaded yet.
+        let mut cli = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
+        cli.add_note(
+            NoteSubject::target("rust-target"),
+            NoteKind::Decision,
+            "from the CLI".into(),
+            String::new(),
+            "agent:test".into(),
+            false,
+        );
+        cli.save_to(&path).unwrap();
+
+        // The user changes a setting in the window: the note survives.
+        assert!(shared.apply_config_change_at(&path, |c| c.disk_warn_percent = 70));
+        let on_disk = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
+        assert_eq!(on_disk.disk_warn_percent, 70);
+        assert!(on_disk.notes.iter().any(|n| n.title == "from the CLI"));
+
+        // A broken file is not written over, and the window says why.
+        fs::write(&path, "not = = toml").unwrap();
+        assert!(!shared.apply_config_change_at(&path, |c| c.disk_warn_percent = 60));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not = = toml");
+        assert!(shared.status_message.as_deref().unwrap_or("").contains("Change not saved"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

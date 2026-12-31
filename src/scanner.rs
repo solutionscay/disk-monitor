@@ -147,8 +147,29 @@ pub fn permission_hint(path: &Path, kind: ScanIssueKind, privacy_block: bool) ->
              Full Disk Access, then add Disk Monitor."
                 .to_string()
         })
+    } else if let Some(hint) = root_only_storage_hint(path) {
+        Some(hint.to_string())
     } else {
         Some("Check that your user can read this path (ls -ld, file ownership).".to_string())
+    }
+}
+
+/// Container engines that run as root keep their storage where only root can read it.
+/// Group membership (`docker`) does not help, so the generic hint is wrong there.
+fn root_only_storage_hint(path: &Path) -> Option<&'static str> {
+    if path.starts_with("/var/lib/docker") {
+        Some(
+            "Only root can read Docker storage, also for members of the docker group. \
+             Run `docker system df` to see its size, then turn off this target if you do \
+             not use Podman.",
+        )
+    } else if path.starts_with("/var/lib/containers") {
+        Some(
+            "Only root can read the storage of rootful Podman. \
+             Run `sudo podman system df` to see its size.",
+        )
+    } else {
+        None
     }
 }
 
@@ -878,6 +899,13 @@ mod tests {
     fn hints_tell_privacy_blocks_from_file_permissions() {
         let home = home_dir().unwrap();
         let docs = home.join("Documents").join("x");
+        let docker = permission_hint(
+            Path::new("/var/lib/docker"),
+            ScanIssueKind::PermissionDenied,
+            false,
+        )
+        .unwrap();
+        assert!(docker.contains("docker system df"), "{docker}");
         let eacces = permission_hint(&docs, ScanIssueKind::PermissionDenied, false).unwrap();
         assert!(eacces.contains("ls -ld"), "{eacces}");
 
