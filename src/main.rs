@@ -1,4 +1,5 @@
 mod alerts;
+mod demo;
 mod tray;
 mod ui;
 
@@ -22,12 +23,69 @@ use ui::{DiskMonitorView, SharedMonitor};
 
 type WindowSlot = Arc<Mutex<Option<(AnyWindowHandle, Entity<DiskMonitorView>)>>>;
 
+/// Window size from `--size WxH`, else 780x660.
+fn window_size() -> (f32, f32) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    arg_value(&args, "--size")
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+        })
+        .filter(|(w, h)| *w >= 620.0 && *h >= 480.0)
+        .unwrap_or((780.0, 660.0))
+}
+
+/// Value of `--flag value` or `--flag=value`.
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    args.iter().enumerate().find_map(|(i, a)| {
+        if a == flag {
+            args.get(i + 1).cloned()
+        } else {
+            a.strip_prefix(&prefix).map(str::to_string)
+        }
+    })
+}
+
 fn main() {
-    let start_in_background = std::env::args().any(|a| a == "--background" || a == "-b");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "disk-monitor — GPUI disk and developer artifact monitor
+
+USAGE:
+  disk-monitor [--background] [--demo] [--tab <tab>] [--expand <ids>]
+
+OPTIONS:
+  -b, --background   Start without a window (Linux tray)
+  --demo             Show made-up data; scan nothing, read and write no files
+  --tab <tab>        Start on overview, targets, alerts or settings
+  --expand <ids>     Open rows at start: target ids and disk:<mount>, comma-separated
+  --compose <id>     Open the add-note form on a target id or disk:<mount>
+  --size <WxH>       Window size in pixels (default 780x660)"
+        );
+        return;
+    }
+    let start_in_background = args.iter().any(|a| a == "--background" || a == "-b");
+    let demo_mode = args.iter().any(|a| a == "--demo")
+        || std::env::var("DISK_MONITOR_DEMO").is_ok_and(|v| v == "1");
+    ui::set_initial_view(
+        arg_value(&args, "--tab").as_deref(),
+        arg_value(&args, "--expand").as_deref(),
+        arg_value(&args, "--compose").as_deref(),
+    );
 
     // Fingerprint before loading, so a write that races with startup is picked up later.
-    let config_fingerprint = ConfigFingerprint::of(&config_path());
-    let config = AppConfig::load();
+    let config_fingerprint = if demo_mode {
+        None
+    } else {
+        ConfigFingerprint::of(&config_path())
+    };
+    let config = if demo_mode {
+        demo::config()
+    } else {
+        AppConfig::load()
+    };
     let (scan_tx, scan_rx) = mpsc::channel::<()>();
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
     let generation = Arc::new(AtomicU64::new(0));
@@ -45,10 +103,15 @@ fn main() {
         scan_trigger: scan_tx,
         generation: generation.clone(),
         config_fingerprint,
+        demo: demo_mode,
     }));
 
-    let notify_tx = spawn_notifier(shared.clone());
-    spawn_background_scanner(shared.clone(), scan_rx, notify_tx);
+    if demo_mode {
+        spawn_demo_scanner(shared.clone(), scan_rx);
+    } else {
+        let notify_tx = spawn_notifier(shared.clone());
+        spawn_background_scanner(shared.clone(), scan_rx, notify_tx);
+    }
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -164,7 +227,8 @@ fn open_monitor_window(
     shared: Arc<Mutex<SharedMonitor>>,
     window_slot: WindowSlot,
 ) {
-    let bounds = Bounds::centered(None, size(px(780.0), px(660.0)), cx);
+    let (w, h) = window_size();
+    let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(620.0), px(480.0))),
@@ -216,6 +280,39 @@ fn spawn_notifier(shared: Arc<Mutex<SharedMonitor>>) -> mpsc::Sender<AlertEvent>
         })
         .expect("failed to spawn notifier thread");
     tx
+}
+
+/// Demo mode: answer every scan request with the made-up snapshot for the current config,
+/// so settings changed in the window (a disk's watch, a threshold) show up.
+fn spawn_demo_scanner(shared: Arc<Mutex<SharedMonitor>>, scan_rx: mpsc::Receiver<()>) {
+    thread::Builder::new()
+        .name("disk-monitor-demo".into())
+        .spawn(move || {
+            let mut first = true;
+            loop {
+                if let Ok(mut guard) = shared.lock() {
+                    let snapshot = demo::snapshot(&guard.config);
+                    let state = &mut *guard;
+                    let fired = state.alerts.evaluate(&snapshot, &state.config);
+                    for ev in fired {
+                        state.alerts.mark_notified(&ev.id, ev.timestamp);
+                    }
+                    if first {
+                        // Older entries, so the Alerts tab has some history.
+                        state.alerts.seed_demo_history();
+                        first = false;
+                    }
+                    state.snapshot = Some(snapshot);
+                    state.scanning = false;
+                    state.scan_started_at = None;
+                    state.bump();
+                }
+                if scan_rx.recv().is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("failed to spawn demo thread");
 }
 
 fn spawn_background_scanner(

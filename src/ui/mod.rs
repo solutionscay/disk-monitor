@@ -45,6 +45,51 @@ pub struct SharedMonitor {
     pub generation: Arc<AtomicU64>,
     /// Version of `config.toml` that `config` was last loaded from or saved to.
     pub config_fingerprint: Option<ConfigFingerprint>,
+    /// Demo mode: made-up data, and config changes stay in memory.
+    pub demo: bool,
+}
+
+/// Initial tab and expanded rows, from `--tab` and `--expand`.
+#[derive(Clone, Default)]
+struct InitialView {
+    tab: Option<ActiveTab>,
+    expand: Vec<String>,
+    compose: Option<String>,
+}
+
+static INITIAL_VIEW: std::sync::OnceLock<InitialView> = std::sync::OnceLock::new();
+
+/// `target-id` or `disk:<mount>` to a note subject.
+fn parse_subject_ref(raw: &str) -> NoteSubject {
+    match raw.strip_prefix("disk:") {
+        Some(mount) => NoteSubject::disk(mount),
+        None => NoteSubject::target(raw),
+    }
+}
+
+/// Set the first window's tab, expanded rows (`target-id` or `disk:<mount>`), and a row
+/// whose add-note form starts open.
+pub fn set_initial_view(tab: Option<&str>, expand: Option<&str>, compose: Option<&str>) {
+    let tab = tab.and_then(|t| match t.to_ascii_lowercase().as_str() {
+        "overview" => Some(ActiveTab::Overview),
+        "targets" => Some(ActiveTab::Targets),
+        "alerts" => Some(ActiveTab::Alerts),
+        "settings" => Some(ActiveTab::Settings),
+        _ => None,
+    });
+    let expand = expand
+        .map(|e| {
+            e.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = INITIAL_VIEW.set(InitialView {
+        tab,
+        expand,
+        compose: compose.map(str::to_string),
+    });
 }
 
 impl SharedMonitor {
@@ -57,6 +102,10 @@ impl SharedMonitor {
     }
 
     pub fn save_config(&mut self) {
+        if self.demo {
+            self.bump();
+            return;
+        }
         match self.config.save() {
             Ok(()) => self.status_message = None,
             Err(err) => self.status_message = Some(format!("Config save failed: {err}")),
@@ -71,6 +120,9 @@ impl SharedMonitor {
     /// A file that cannot be read or parsed keeps the current settings and shows the error in
     /// the window. A deleted file keeps the current settings.
     pub fn reload_config_if_changed(&mut self) -> bool {
+        if self.demo {
+            return false;
+        }
         self.reload_config_from_if_changed(&config_path())
     }
 
@@ -156,11 +208,21 @@ impl DiskMonitorView {
             TextareaState::new(window, cx).placeholder("Details (optional). Markdown is fine.")
         });
 
-        Self {
+        let initial = INITIAL_VIEW.get().cloned().unwrap_or_default();
+        let mut expanded_targets = HashSet::new();
+        let mut expanded_disks = HashSet::new();
+        for id in initial.expand.iter().cloned().chain(initial.compose.clone()) {
+            match id.strip_prefix("disk:") {
+                Some(mount) => expanded_disks.insert(mount.to_string()),
+                None => expanded_targets.insert(id),
+            };
+        }
+
+        let mut view = Self {
             shared,
-            tab: ActiveTab::Overview,
-            expanded_targets: HashSet::new(),
-            expanded_disks: HashSet::new(),
+            tab: initial.tab.unwrap_or(ActiveTab::Overview),
+            expanded_targets,
+            expanded_disks,
             note_form: None,
             note_title_input,
             note_body_input,
@@ -170,7 +232,30 @@ impl DiskMonitorView {
             new_target_mode: NewTargetMode::Path,
             new_target_threshold_gb: 2.0,
             form_feedback: None,
+        };
+        if let Some(subject) = initial.compose.as_deref().map(parse_subject_ref) {
+            let demo = view.shared.lock().map(|g| g.demo).unwrap_or(false);
+            if demo {
+                view.note_title_input.update(cx, |inp, cx| {
+                    inp.set_value("Studio SSD holds the active video projects", window, cx)
+                });
+                view.note_body_input.update(cx, |inp, cx| {
+                    inp.set_value(
+                        "Renders and proxies live here. Move finished projects to Archive.",
+                        window,
+                        cx,
+                    )
+                });
+            }
+            view.note_form = Some(NoteForm {
+                subject,
+                editing: None,
+                kind: NoteKind::Procedure,
+                pinned: false,
+                error: None,
+            });
         }
+        view
     }
 
     fn mutate_config<F>(&mut self, cx: &mut Context<Self>, trigger_rescan: bool, f: F)
@@ -1057,7 +1142,7 @@ impl DiskMonitorView {
                                             .font_family(MONO)
                                             .text_size(px(12.0))
                                             .text_color(c(TEXT_3))
-                                            .child(ev.timestamp.format("%H:%M:%S").to_string()),
+                                            .child(alert_time(ev.timestamp)),
                                     ),
                             )
                             .child(
@@ -1700,6 +1785,15 @@ fn empty(title: &'static str, detail: &'static str) -> AnyElement {
         .into_any_element()
 }
 
+/// Time of day for today's alerts, date and time for older ones.
+fn alert_time(ts: chrono::DateTime<chrono::Local>) -> String {
+    if ts.date_naive() == chrono::Local::now().date_naive() {
+        ts.format("%H:%M:%S").to_string()
+    } else {
+        ts.format("%b %-d %H:%M").to_string()
+    }
+}
+
 fn note_tint(kind: NoteKind) -> u32 {
     match kind {
         NoteKind::Decision => WORKING,
@@ -1883,6 +1977,7 @@ mod tests {
             scan_trigger,
             generation: Arc::new(AtomicU64::new(0)),
             config_fingerprint: fingerprint,
+            demo: false,
         }
     }
 
