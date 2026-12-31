@@ -2,6 +2,7 @@ mod alerts;
 mod demo;
 #[cfg(target_os = "macos")]
 mod macos_notify;
+mod monitor;
 mod tray;
 mod ui;
 
@@ -21,7 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tray::{TrayCommand, TrayController};
-use ui::{DiskMonitorView, SharedMonitor};
+use monitor::{ConfigJob, SharedMonitor};
+use ui::DiskMonitorView;
 
 type WindowSlot = Arc<Mutex<Option<(AnyWindowHandle, Entity<DiskMonitorView>)>>>;
 
@@ -108,13 +110,21 @@ OPTIONS:
         generation: generation.clone(),
         config_fingerprint,
         demo: demo_mode,
+        config_jobs: None,
     }));
+    // All config file work runs on this worker, never under the monitor mutex.
+    let config_jobs = (!demo_mode).then(|| {
+        let jobs = monitor::spawn_config_worker(shared.clone(), config_path());
+        shared.lock().unwrap().config_jobs = Some(jobs.clone());
+        jobs
+    });
 
     if demo_mode {
         spawn_demo_scanner(shared.clone(), scan_rx);
     } else {
         let notify_tx = spawn_notifier(shared.clone());
-        spawn_background_scanner(shared.clone(), scan_rx, notify_tx);
+        let jobs = config_jobs.clone().expect("config worker runs outside demo mode");
+        spawn_background_scanner(shared.clone(), scan_rx, notify_tx, jobs);
     }
 
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
@@ -141,6 +151,7 @@ OPTIONS:
             let mut last_seen_gen = generation.load(Ordering::Relaxed);
             let mut ticks: u64 = 0;
             let tray_poll = tray_main.clone();
+            let config_jobs_poll = config_jobs.clone();
 
             cx.spawn(async move |cx| {
                 loop {
@@ -151,12 +162,12 @@ OPTIONS:
                     tray_poll.apply_pending();
 
                     // Every 2 s, pick up config.toml changes made outside the app (CLI, agents)
-                    // and rescan with them right away.
+                    // and rescan with them right away. The worker checks the file; this only
+                    // sends it a message, so the UI thread does no file work.
                     if ticks % 8 == 0
-                        && let Ok(mut guard) = shared_poll.lock()
-                        && guard.reload_config_if_changed()
+                        && let Some(jobs) = &config_jobs_poll
                     {
-                        guard.trigger_scan();
+                        let _ = jobs.send(ConfigJob::Reload { done: None });
                     }
 
                     // While a scan runs, redraw once a second so the footer timer moves.
@@ -343,13 +354,15 @@ fn spawn_background_scanner(
     shared: Arc<Mutex<SharedMonitor>>,
     scan_rx: mpsc::Receiver<()>,
     notify_tx: mpsc::Sender<AlertEvent>,
+    config_jobs: mpsc::Sender<ConfigJob>,
 ) {
     thread::Builder::new()
         .name("disk-monitor-scanner".into())
         .spawn(move || loop {
+            // Scan with the newest settings: the worker reloads a changed file first.
+            monitor::reload_config_and_wait(&config_jobs);
             let cfg = {
                 let mut guard = shared.lock().unwrap();
-                guard.reload_config_if_changed();
                 guard.scanning = true;
                 guard.scan_started_at = Some(std::time::Instant::now());
                 guard.bump();
@@ -373,23 +386,29 @@ fn spawn_background_scanner(
             );
             let _ = save_latest_snapshot(&snapshot);
 
-            let to_notify = {
+            // The tray call can block (ksni talks to D-Bus), so make it without the lock.
+            let tray_summary = format_tray_summary(&snapshot);
+            let tray_severity = snapshot.worst_severity();
+            let (to_notify, tray) = {
                 let mut guard = shared.lock().unwrap();
                 let state = &mut *guard;
                 let fired = state.alerts.evaluate(&snapshot, &state.config);
-                if let Some(tray) = &state.tray {
-                    tray.update(format_tray_summary(&snapshot), snapshot.worst_severity());
-                }
+                let tray = state.tray.clone();
                 state.snapshot = Some(snapshot);
                 state.scanning = false;
                 state.scan_started_at = None;
                 state.bump();
-                if state.config.desktop_notifications {
+                let fired = if state.config.desktop_notifications {
                     fired
                 } else {
                     Vec::new()
-                }
+                };
+                (fired, tray)
             };
+
+            if let Some(tray) = tray {
+                tray.update(tray_summary, tray_severity);
+            }
 
             // Hand notifications off only after the shared lock is released.
             for event in to_notify {
