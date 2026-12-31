@@ -24,6 +24,10 @@ scripts/install-linux-desktop.sh --autostart
 
 The first command puts `disk-monitor` and `disk-monitor-cli` in `~/.cargo/bin`. Do it again after each `git pull` to update.
 
+Release builds have no symbol tables, so they are smaller. To read a crash backtrace, build a copy with symbols: `cargo build --profile release-unstripped`. It is in `target/release-unstripped`.
+
+To install only the CLI, without the desktop libraries of the app, run `cargo install --path . --locked --no-default-features --bin disk-monitor-cli`.
+
 The script installs the app icon and a `.desktop` file in `~/.local/share`. Then the app is in the application menu, and the window shows the icon. With `--autostart`, the script also adds `~/.config/autostart/disk-monitor.desktop`, and the app starts in the tray at login. The `.desktop` files use the full path of the `disk-monitor` that is first on your `PATH`.
 
 ## Tray icon
