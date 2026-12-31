@@ -178,6 +178,31 @@ impl AlertEngine {
         Some(event)
     }
 
+    /// Demo mode only: add a few older, resolved entries to the history.
+    pub fn seed_demo_history(&mut self) {
+        let now = Local::now();
+        let old = [
+            (26, Severity::Critical, "Critical disk space: / (91.2%)", "87.5 GB free of 994.7 GB"),
+            (27, Severity::Warning, "Low disk space: / (84.0%)", "159.2 GB free of 994.7 GB"),
+            (
+                50,
+                Severity::Warning,
+                "Watch target threshold exceeded: Rust target/",
+                "24.1 GB used (threshold 10.0 GB across 13 locations).",
+            ),
+        ];
+        for (hours, severity, title, detail) in old {
+            self.history.push(AlertEvent {
+                id: format!("demo:{hours}"),
+                timestamp: now - chrono::Duration::hours(hours),
+                severity,
+                title: title.into(),
+                detail: detail.into(),
+                notified: true,
+            });
+        }
+    }
+
     /// Mark a history entry as delivered once the notifier thread has shown it.
     pub fn mark_notified(&mut self, id: &str, timestamp: DateTime<Local>) {
         if let Some(ev) = self

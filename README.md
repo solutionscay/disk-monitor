@@ -4,17 +4,37 @@ A small, read-only GPUI desktop app for developers that monitors all mounted dis
 
 **Monitor and alert only** — this app never deletes or modifies files.
 
+![Overview: disks, unreadable paths and the largest targets](docs/screenshots/overview.png)
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/targets-notes.png" alt="Targets with notes from a user and an agent"></td>
+    <td><img src="docs/screenshots/disk-notes.png" alt="A disk with its watch off and the reason, and the add-note form"></td>
+  </tr>
+  <tr>
+    <td align="center">Targets, with notes on how to clean them and what was done</td>
+    <td align="center">Per-disk watch settings, and why a disk is not watched</td>
+  </tr>
+</table>
+
+<sub>Screenshots use demo mode (`disk-monitor --demo`): the data is made up. Run `scripts/screenshots-macos.sh` to make them again.</sub>
+
 ## Features
 
 - **All Mounted Disks**: Tracks total, used, and free space across physical filesystems with configurable Warning (%) and Critical (%) thresholds.
 - **Preloaded Developer Targets**:
   - Project build artifacts (scanned under your configurable project roots): Rust `target/`, `node_modules/`, web build caches (`.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`), Python environments (`.venv`, `venv`, `__pycache__`, `.pytest_cache`).
   - Global caches & toolchains: Cargo (`~/.cargo/registry`, `~/.cargo/git`), Rustup (`~/.rustup`), npm/pnpm/yarn/bun, pip/uv/poetry, Go module & build caches, Gradle & Maven, Docker/Podman storage, HuggingFace & Ollama model caches, Desktop Trash, and optional `~/.cache`.
+- **Notes on disks and targets**: Record decisions (why a disk watch is off, why a target is disabled), procedures (what is safe to delete), warnings and history (what a cleanup reclaimed). Agents write them with `disk-monitor-cli notes`; the app shows them on each row and lets you add, edit, pin and remove them.
+- **Per-disk settings**: Turn the watch off for one disk, or give it its own warning and critical percentages.
+- **Unreadable paths are reported, not hidden**: Folders the scanner cannot read are listed with the reason and, on macOS, the privacy setting that would allow it.
 - **Custom Watch Targets & Roots**: Toggle targets on/off, tune per-target GB thresholds, add/remove project scan roots, or add custom paths and directory-name patterns right in the Settings tab.
 - **Background Tray + Desktop Alerts**:
   - Runs a system tray icon (StatusNotifierItem / AppIndicator) with live status, **Open Disk Monitor**, **Scan Now**, and **Quit**.
   - Closing the window keeps the monitor running in the background (configurable).
   - Fires native desktop notifications with cooldown throttling and escalation detection (Warning -> Critical), plus an in-app **Alerts** history log.
+
+    <img src="docs/screenshots/alerts.png" alt="Alert history" width="600">
 
 ## Install on macOS
 
@@ -61,7 +81,45 @@ disk-monitor-cli latest --json
 
 # List configured watch targets, thresholds, and project roots
 disk-monitor-cli targets --json
+
+# Per-disk watch settings
+disk-monitor-cli config disk list
+disk-monitor-cli config disk /Volumes/Archive --disable
+disk-monitor-cli config disk / --warn 85 --critical 95
 ```
+
+### Notes (`disk-monitor-cli notes`)
+
+Notes are stored in `config.toml`, shown in the app, and included for each disk and target in `scan --json`, `latest --json` and `targets --json`, so the next agent reads the decisions with the data.
+
+```bash
+# Why a disk is not watched
+disk-monitor-cli notes add --disk /Volumes/Archive --kind decision \
+  --title "Archive drive is kept full on purpose" --author user --pinned
+
+# How to clean a target, from a file or stdin
+disk-monitor-cli notes add --target rust-target --kind procedure \
+  --title "Safe to clean" --body-file - --author agent:sc-disk-cleanup < procedure.md
+
+# What a cleanup did
+disk-monitor-cli notes add --target rust-target --kind history \
+  --title "Cleaned 9 projects, reclaimed 22.4 GB" --author agent:sc-disk-cleanup
+
+disk-monitor-cli notes list --target rust-target --json
+disk-monitor-cli notes edit <id> --pinned false
+disk-monitor-cli notes rm <id>
+```
+
+Kinds: `decision`, `procedure`, `warning`, `history`, `info`.
+
+### Demo mode
+
+```bash
+disk-monitor --demo                                  # made-up data; reads and writes no files
+disk-monitor --demo --tab targets --expand rust-target --size 860x900
+```
+
+`--tab`, `--expand` (target ids and `disk:<mount>`) and `--compose` also work outside demo mode.
 
 > Note: `gpui-macros 0.3.0` currently requires a Rust toolchain newer than 1.96 (`str::trim_prefix`). `rust-toolchain.toml` is configured to use `nightly` automatically.
 
