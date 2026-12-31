@@ -17,6 +17,12 @@ chrono = { version = "0.4", features = ["serde"] }
 notify-rust = "4.11"
 ksni = { version = "0.3", features = ["blocking"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSObject", "NSString"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+
 [profile.dev.package.gpui]
 opt-level = 3
 

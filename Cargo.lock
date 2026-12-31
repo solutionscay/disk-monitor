@@ -1300,11 +1300,15 @@ dependencies = [
 name = "disk-monitor"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "chrono",
  "directories",
  "gpui-kit",
  "ksni",
  "notify-rust",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "serde",
  "serde_json",
  "sysinfo 0.33.1",
