@@ -6,7 +6,7 @@ use disk_monitor::config::{
     AppConfig, ConfigFingerprint, WatchKind, WatchTarget, config_path, default_watch_targets,
 };
 use disk_monitor::scanner::{
-    DiskReport, ScanSnapshot, Severity, TargetReport, display_path, format_bytes,
+    DiskReport, ScanIssue, ScanSnapshot, Severity, TargetReport, display_path, format_bytes,
 };
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, TitleBar,
@@ -34,6 +34,8 @@ pub struct SharedMonitor {
     pub config: AppConfig,
     pub snapshot: Option<ScanSnapshot>,
     pub scanning: bool,
+    /// When the scan in progress started (None when idle).
+    pub scan_started_at: Option<std::time::Instant>,
     pub alerts: AlertEngine,
     pub status_message: Option<String>,
     pub tray: Option<Arc<TrayController>>,
@@ -405,6 +407,17 @@ impl DiskMonitorView {
                 )),
             ))
             .children(snap.disks.iter().map(render_disk_row))
+            .when(snap.unreadable_count() > 0, |d| {
+                d.child(band_with(
+                    "Access",
+                    meta(format!(
+                        "{} path{} could not be read",
+                        snap.unreadable_count(),
+                        if snap.unreadable_count() == 1 { "" } else { "s" }
+                    )),
+                ))
+                .child(render_access_notice(snap))
+            })
             .child(band_with(
                 "Largest targets",
                 meta(format!("{} watched", format_bytes(snap.total_watched_bytes()))),
@@ -440,7 +453,7 @@ impl DiskMonitorView {
                 } else {
                     0.0
                 };
-                let can_open = !target.top_hits.is_empty();
+                let can_open = !target.top_hits.is_empty() || !target.unreadable.is_empty();
                 let name_color = if target.enabled { TEXT } else { TEXT_DIM };
 
                 v_flex()
@@ -498,6 +511,15 @@ impl DiskMonitorView {
                             .when_some(state_words(target.severity), |d, (w, tint)| {
                                 d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
                             })
+                            .when(target.enabled && target.unreadable_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(12.0))
+                                        .text_color(c(WAITING_TEXT))
+                                        .child(format!("{} unreadable", target.unreadable_count)),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_none()
@@ -549,7 +571,13 @@ impl DiskMonitorView {
                                                 .text_color(c(TEXT_3))
                                                 .child(format_bytes(hit.bytes)),
                                         )
-                                })),
+                                }))
+                                .when(!target.unreadable.is_empty(), |d| {
+                                    d.child(render_unreadable(
+                                        target.unreadable_count,
+                                        &target.unreadable,
+                                    ))
+                                }),
                         )
                     })
             }))
@@ -979,15 +1007,19 @@ impl DiskMonitorView {
 
 impl Render for DiskMonitorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (config, snapshot, scanning, status_msg) = {
+        let (config, snapshot, scanning, status_msg, scan_started_at) = {
             let guard = self.shared.lock().unwrap();
             (
                 guard.config.clone(),
                 guard.snapshot.clone(),
                 guard.scanning,
                 guard.status_message.clone(),
+                guard.scan_started_at,
             )
         };
+        let long_scan_secs = scan_started_at
+            .map(|t| t.elapsed().as_secs())
+            .filter(|secs| scanning && *secs >= LONG_SCAN_SECS);
 
         let alert_count = snapshot
             .as_ref()
@@ -1000,6 +1032,8 @@ impl Render for DiskMonitorView {
 
         let (footer_left, footer_error) = if let Some(msg) = status_msg {
             (msg, true)
+        } else if let Some(secs) = long_scan_secs {
+            (long_scan_message(secs), false)
         } else if let Some(snap) = &snapshot {
             (
                 format!(
@@ -1088,6 +1122,76 @@ impl Render for DiskMonitorView {
                 ),
         )
     }
+}
+
+/// A scan running longer than this may be waiting on a macOS privacy prompt.
+const LONG_SCAN_SECS: u64 = 15;
+
+fn long_scan_message(secs: u64) -> String {
+    if cfg!(target_os = "macos") {
+        format!("Scanning for {secs} s. If macOS asks for access to a folder, answer it to continue.")
+    } else {
+        format!("Scanning for {secs} s. Large folders take longer.")
+    }
+}
+
+/// Unreadable paths under one target: a count, the first paths, and the fix-it hint.
+fn render_unreadable(count: usize, issues: &[ScanIssue]) -> AnyElement {
+    let mut hints: Vec<String> = Vec::new();
+    for hint in issues.iter().filter_map(|i| i.hint.clone()) {
+        if !hints.contains(&hint) {
+            hints.push(hint);
+        }
+    }
+    v_flex()
+        .pt(px(6.0))
+        .gap(px(2.0))
+        .text_size(px(12.0))
+        .child(div().text_color(c(WAITING_TEXT)).child(format!(
+            "{count} path{} could not be read. Their sizes are not counted.",
+            if count == 1 { "" } else { "s" }
+        )))
+        .children(issues.iter().take(5).map(|i| {
+            div()
+                .font_family(MONO)
+                .truncate()
+                .text_color(c(TEXT_3))
+                .child(format!("{} ({})", display_path(&i.path), i.message))
+        }))
+        .when(count > 5, |d| {
+            d.child(div().text_color(c(TEXT_DIM)).child(format!("and {} more", count - 5)))
+        })
+        .children(hints.into_iter().map(|h| div().text_color(c(TEXT_2)).child(h)))
+        .into_any_element()
+}
+
+/// Overview notice: unreadable project roots and the distinct fix-it hints.
+fn render_access_notice(snap: &ScanSnapshot) -> AnyElement {
+    v_flex()
+        .px(px(16.0))
+        .py(px(10.0))
+        .gap(px(4.0))
+        .border_b_1()
+        .border_color(c(RULE))
+        .text_size(px(12.0))
+        .child(
+            div()
+                .text_color(c(WAITING_TEXT))
+                .child("Sizes under these paths are not counted. Open Targets for the paths."),
+        )
+        .children(snap.root_issues.iter().map(|i| {
+            div()
+                .font_family(MONO)
+                .truncate()
+                .text_color(c(TEXT_3))
+                .child(format!("Project root {} ({})", display_path(&i.path), i.message))
+        }))
+        .children(
+            snap.permission_hints()
+                .into_iter()
+                .map(|h| div().text_color(c(TEXT_2)).child(h)),
+        )
+        .into_any_element()
 }
 
 impl ActiveTab {
@@ -1341,6 +1445,7 @@ mod tests {
             config,
             snapshot: None,
             scanning: false,
+            scan_started_at: None,
             alerts: AlertEngine::new(),
             status_message: None,
             tray: None,

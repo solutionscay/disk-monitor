@@ -38,6 +38,108 @@ pub struct TargetHit {
     pub modified_at: Option<DateTime<Local>>,
 }
 
+/// Why a path could not be measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanIssueKind {
+    PermissionDenied,
+    NotFound,
+    Other,
+}
+
+/// A path the scanner could not read. Its size is not included in the totals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanIssue {
+    pub path: PathBuf,
+    pub kind: ScanIssueKind,
+    pub message: String,
+    /// What the user can do about it, e.g. which macOS privacy permission to give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Maximum unreadable paths kept per target or per scan; the count is always exact.
+pub const MAX_ISSUES_KEPT: usize = 20;
+
+/// Collects unreadable paths during a scan: an exact count and the first few paths.
+#[derive(Debug, Default)]
+struct IssueLog {
+    count: usize,
+    kept: Vec<ScanIssue>,
+}
+
+impl IssueLog {
+    fn record_io(&mut self, path: &Path, err: &std::io::Error) {
+        let kind = match err.kind() {
+            std::io::ErrorKind::PermissionDenied => ScanIssueKind::PermissionDenied,
+            std::io::ErrorKind::NotFound => ScanIssueKind::NotFound,
+            // macOS privacy controls (TCC) deny with EPERM, which std maps to "other".
+            _ if err.raw_os_error() == Some(1) => ScanIssueKind::PermissionDenied,
+            _ => ScanIssueKind::Other,
+        };
+        // A file that vanished mid-scan (caches churn) is not a problem worth reporting.
+        if kind == ScanIssueKind::NotFound {
+            return;
+        }
+        self.count += 1;
+        if self.kept.len() < MAX_ISSUES_KEPT {
+            self.kept.push(ScanIssue {
+                path: path.to_path_buf(),
+                kind,
+                message: err.to_string(),
+                hint: permission_hint(path, kind, is_privacy_block(err)),
+            });
+        }
+    }
+
+    fn record_walk(&mut self, fallback: &Path, err: &walkdir::Error) {
+        let path = err.path().unwrap_or(fallback);
+        // Errors without an io::Error (symlink loops) are not access problems.
+        if let Some(io) = err.io_error() {
+            self.record_io(path, io);
+        }
+    }
+}
+
+/// True when macOS privacy controls (TCC) blocked the access. TCC denies with EPERM
+/// ("Operation not permitted"); ordinary Unix permissions deny with EACCES.
+fn is_privacy_block(err: &std::io::Error) -> bool {
+    cfg!(target_os = "macos") && err.raw_os_error() == Some(1)
+}
+
+/// Suggest how to fix a permission error. For a macOS privacy block this names the privacy
+/// setting that controls the path; otherwise it suggests checking file permissions.
+pub fn permission_hint(path: &Path, kind: ScanIssueKind, privacy_block: bool) -> Option<String> {
+    if kind != ScanIssueKind::PermissionDenied {
+        return None;
+    }
+    if privacy_block {
+        let home = home_dir().unwrap_or_default();
+        let under = |rel: &str| path.starts_with(home.join(rel));
+        let files_and_folders = |what: &str| {
+            format!(
+                "Allow Disk Monitor to access {what}: System Settings > Privacy & Security > \
+                 Files and Folders > Disk Monitor."
+            )
+        };
+        Some(if under("Documents") {
+            files_and_folders("the Documents folder")
+        } else if under("Desktop") {
+            files_and_folders("the Desktop folder")
+        } else if under("Downloads") {
+            files_and_folders("the Downloads folder")
+        } else if path.starts_with("/Volumes") {
+            files_and_folders("removable and network volumes")
+        } else {
+            "Give Disk Monitor Full Disk Access: System Settings > Privacy & Security > \
+             Full Disk Access, then add Disk Monitor."
+                .to_string()
+        })
+    } else {
+        Some("Check that your user can read this path (ls -ld, file ownership).".to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetReport {
     pub id: String,
@@ -51,6 +153,12 @@ pub struct TargetReport {
     pub match_count: usize,
     pub top_hits: Vec<TargetHit>,
     pub severity: Severity,
+    /// Number of paths that could not be read; their sizes are missing from `total_bytes`.
+    #[serde(default)]
+    pub unreadable_count: usize,
+    /// The first [`MAX_ISSUES_KEPT`] unreadable paths.
+    #[serde(default)]
+    pub unreadable: Vec<ScanIssue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +167,9 @@ pub struct ScanSnapshot {
     pub duration_ms: u128,
     pub disks: Vec<DiskReport>,
     pub targets: Vec<TargetReport>,
+    /// Configured project roots that are missing or cannot be read.
+    #[serde(default)]
+    pub root_issues: Vec<ScanIssue>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +207,28 @@ impl ScanSnapshot {
             .filter(|t| t.enabled && t.severity != Severity::Ok)
             .count();
         disk_alerts + target_alerts
+    }
+
+    /// Total unreadable paths across enabled targets and project roots.
+    pub fn unreadable_count(&self) -> usize {
+        self.root_issues.len()
+            + self
+                .targets
+                .iter()
+                .filter(|t| t.enabled)
+                .map(|t| t.unreadable_count)
+                .sum::<usize>()
+    }
+
+    /// Distinct fix-it hints across all unreadable paths, in first-seen order.
+    pub fn permission_hints(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.root_issues
+            .iter()
+            .chain(self.targets.iter().filter(|t| t.enabled).flat_map(|t| &t.unreadable))
+            .filter_map(|i| i.hint.clone())
+            .filter(|h| seen.insert(h.clone()))
+            .collect()
     }
 
     pub fn worst_severity(&self) -> Severity {
@@ -150,12 +283,14 @@ pub fn run_scan(config: &AppConfig) -> ScanSnapshot {
 pub fn run_scan_with_options(config: &AppConfig, options: ScanOptions) -> ScanSnapshot {
     let start = Instant::now();
     let disks = scan_disks(config);
-    let targets = scan_targets_with_options(config, options);
+    let (roots, root_issues) = resolve_project_roots(config);
+    let targets = scan_targets_in_roots(config, &roots, options);
     ScanSnapshot {
         scanned_at: Local::now(),
         duration_ms: start.elapsed().as_millis(),
         disks,
         targets,
+        root_issues,
     }
 }
 
@@ -238,21 +373,56 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
     reports
 }
 
-pub fn scan_targets_with_options(config: &AppConfig, options: ScanOptions) -> Vec<TargetReport> {
-    let roots: Vec<PathBuf> = config
-        .project_roots
-        .iter()
-        .map(|r| expand_tilde(r))
-        .filter(|p| p.is_dir())
-        .collect();
+/// Expand the configured project roots and keep the ones that can be listed. Roots that are
+/// missing or unreadable are returned as issues instead of being dropped silently.
+fn resolve_project_roots(config: &AppConfig) -> (Vec<PathBuf>, Vec<ScanIssue>) {
+    let mut roots = Vec::new();
+    let mut issues = Vec::new();
+    for raw in &config.project_roots {
+        let path = expand_tilde(raw);
+        match fs::read_dir(&path) {
+            Ok(_) => roots.push(path),
+            Err(err) => {
+                let kind = match err.kind() {
+                    std::io::ErrorKind::NotFound => ScanIssueKind::NotFound,
+                    std::io::ErrorKind::PermissionDenied => ScanIssueKind::PermissionDenied,
+                    _ if err.raw_os_error() == Some(1) => ScanIssueKind::PermissionDenied,
+                    _ => ScanIssueKind::Other,
+                };
+                issues.push(ScanIssue {
+                    hint: permission_hint(&path, kind, is_privacy_block(&err)).or_else(|| {
+                        (kind == ScanIssueKind::NotFound).then(|| {
+                            "The project root does not exist. Remove it or mount its volume."
+                                .to_string()
+                        })
+                    }),
+                    path,
+                    kind,
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+    (roots, issues)
+}
 
+pub fn scan_targets_with_options(config: &AppConfig, options: ScanOptions) -> Vec<TargetReport> {
+    let (roots, _) = resolve_project_roots(config);
+    scan_targets_in_roots(config, &roots, options)
+}
+
+fn scan_targets_in_roots(
+    config: &AppConfig,
+    roots: &[PathBuf],
+    options: ScanOptions,
+) -> Vec<TargetReport> {
     let mut reports: Vec<TargetReport> = config
         .targets
         .iter()
         .map(|target| {
             scan_single_target(
                 target,
-                &roots,
+                roots,
                 config.project_scan_max_depth,
                 options.max_hits_per_target,
             )
@@ -288,13 +458,16 @@ fn scan_single_target(
             match_count: 0,
             top_hits: Vec::new(),
             severity: Severity::Ok,
+            unreadable_count: 0,
+            unreadable: Vec::new(),
         };
     }
 
+    let mut issues = IssueLog::default();
     let mut hits: Vec<TargetHit> = match &target.kind {
-        WatchKind::Paths { paths } => scan_explicit_paths(paths),
+        WatchKind::Paths { paths } => scan_explicit_paths(paths, &mut issues),
         WatchKind::ProjectPattern { dir_names } => {
-            scan_project_patterns(project_roots, dir_names, max_depth)
+            scan_project_patterns(project_roots, dir_names, max_depth, &mut issues)
         }
     };
 
@@ -325,22 +498,27 @@ fn scan_single_target(
         match_count,
         top_hits: hits,
         severity,
+        unreadable_count: issues.count,
+        unreadable: issues.kept,
     }
 }
 
-fn scan_explicit_paths(paths: &[String]) -> Vec<TargetHit> {
+fn scan_explicit_paths(paths: &[String], issues: &mut IssueLog) -> Vec<TargetHit> {
     let mut seen = HashSet::new();
     let mut hits = Vec::new();
     for raw in paths {
         let expanded = expand_tilde(raw);
-        if !expanded.exists() {
+        // A configured path that does not exist is normal (tool not installed); an
+        // existing path we may not look at is not.
+        if let Err(err) = fs::symlink_metadata(&expanded) {
+            issues.record_io(&expanded, &err);
             continue;
         }
         let canon = fs::canonicalize(&expanded).unwrap_or_else(|_| expanded.clone());
         if !seen.insert(canon) {
             continue;
         }
-        let (bytes, modified_at) = dir_size_and_mtime(&expanded);
+        let (bytes, modified_at) = measure_dir(&expanded, issues);
         if bytes > 0 {
             hits.push(TargetHit {
                 path: expanded,
@@ -356,6 +534,7 @@ fn scan_project_patterns(
     roots: &[PathBuf],
     dir_names: &[String],
     max_depth: usize,
+    issues: &mut IssueLog,
 ) -> Vec<TargetHit> {
     let wanted: HashSet<&str> = dir_names.iter().map(String::as_str).collect();
     let mut seen = HashSet::new();
@@ -368,8 +547,12 @@ fn scan_project_patterns(
             .into_iter();
 
         while let Some(entry_res) = iter.next() {
-            let Ok(entry) = entry_res else {
-                continue;
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    issues.record_walk(root, &err);
+                    continue;
+                }
             };
             if !entry.file_type().is_dir() || entry.depth() == 0 {
                 continue;
@@ -387,7 +570,7 @@ fn scan_project_patterns(
                 if !seen.insert(canon) {
                     continue;
                 }
-                let (bytes, modified_at) = dir_size_and_mtime(&path);
+                let (bytes, modified_at) = measure_dir(&path, issues);
                 if bytes > 0 {
                     hits.push(TargetHit {
                         path,
@@ -405,10 +588,18 @@ fn scan_project_patterns(
 /// Recursively sum file sizes and find the newest modification time inside `path`
 /// without following symlinks.
 pub fn dir_size_and_mtime(path: &Path) -> (u64, Option<DateTime<Local>>) {
+    measure_dir(path, &mut IssueLog::default())
+}
+
+/// [`dir_size_and_mtime`] that records every entry it cannot read in `issues`.
+fn measure_dir(path: &Path, issues: &mut IssueLog) -> (u64, Option<DateTime<Local>>) {
     if path.is_file() {
         return match fs::symlink_metadata(path) {
             Ok(m) => (m.len(), m.modified().ok().map(DateTime::<Local>::from)),
-            Err(_) => (0, None),
+            Err(err) => {
+                issues.record_io(path, &err);
+                (0, None)
+            }
         };
     }
     let mut total: u64 = 0;
@@ -416,9 +607,24 @@ pub fn dir_size_and_mtime(path: &Path) -> (u64, Option<DateTime<Local>>) {
         .ok()
         .and_then(|m| m.modified().ok());
 
-    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
-        if entry.file_type().is_file()
-            && let Ok(meta) = entry.metadata()
+    for entry_res in WalkDir::new(path).follow_links(false) {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                issues.record_walk(path, &err);
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(err) => {
+                issues.record_walk(entry.path(), &err);
+                continue;
+            }
+        };
         {
             total = total.saturating_add(meta.len());
             if let Ok(mtime) = meta.modified()
@@ -484,11 +690,126 @@ mod tests {
         fs::write(target_dir.join("a.bin"), vec![0u8; 4096]).unwrap();
         fs::write(nested_target.join("b.bin"), vec![0u8; 2048]).unwrap();
 
-        let hits = scan_project_patterns(&[base.clone()], &["target".into()], 5);
+        let hits = scan_project_patterns(
+            std::slice::from_ref(&base),
+            &["target".into()],
+            5,
+            &mut IssueLog::default(),
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].bytes, 6144);
         assert!(hits[0].modified_at.is_some());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Root can read everything, so permission tests mean nothing when run as root.
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directories_are_reported_not_hidden() {
+        if running_as_root() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("disk-monitor-perm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target_dir = base.join("app").join("target");
+        let locked = target_dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(target_dir.join("ok.bin"), vec![0u8; 1024]).unwrap();
+        fs::write(locked.join("secret.bin"), vec![0u8; 4096]).unwrap();
+        chmod(&locked, 0o000);
+
+        let mut issues = IssueLog::default();
+        let hits =
+            scan_project_patterns(std::slice::from_ref(&base), &["target".into()], 5, &mut issues);
+
+        chmod(&locked, 0o755);
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].bytes, 1024, "only the readable file is counted");
+        assert_eq!(issues.count, 1);
+        assert_eq!(issues.kept[0].path, locked);
+        assert_eq!(issues.kept[0].kind, ScanIssueKind::PermissionDenied);
+        assert!(issues.kept[0].hint.is_some());
+    }
+
+    #[test]
+    fn missing_explicit_paths_are_not_issues_but_missing_roots_are() {
+        let base = std::env::temp_dir().join(format!("disk-monitor-miss-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let missing = base.join("nope");
+
+        let mut issues = IssueLog::default();
+        let hits = scan_explicit_paths(&[missing.display().to_string()], &mut issues);
+        assert!(hits.is_empty());
+        assert_eq!(issues.count, 0, "a tool that is not installed is not a problem");
+
+        let cfg = AppConfig {
+            project_roots: vec![missing.display().to_string()],
+            ..AppConfig::default()
+        };
+        let (roots, root_issues) = resolve_project_roots(&cfg);
+        assert!(roots.is_empty());
+        assert_eq!(root_issues.len(), 1);
+        assert_eq!(root_issues[0].kind, ScanIssueKind::NotFound);
+        assert!(root_issues[0].hint.is_some());
+    }
+
+    #[test]
+    fn issue_log_counts_everything_but_keeps_a_bounded_list() {
+        let mut log = IssueLog::default();
+        let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        for i in 0..(MAX_ISSUES_KEPT + 5) {
+            log.record_io(Path::new(&format!("/x/{i}")), &err);
+        }
+        assert_eq!(log.count, MAX_ISSUES_KEPT + 5);
+        assert_eq!(log.kept.len(), MAX_ISSUES_KEPT);
+
+        // EPERM (macOS privacy denial) is classified as a permission problem.
+        let mut log = IssueLog::default();
+        log.record_io(Path::new("/y"), &std::io::Error::from_raw_os_error(1));
+        assert_eq!(log.kept[0].kind, ScanIssueKind::PermissionDenied);
+    }
+
+    #[test]
+    fn hints_tell_privacy_blocks_from_file_permissions() {
+        let home = home_dir().unwrap();
+        let docs = home.join("Documents").join("x");
+        let eacces = permission_hint(&docs, ScanIssueKind::PermissionDenied, false).unwrap();
+        assert!(eacces.contains("ls -ld"), "{eacces}");
+
+        let tcc = permission_hint(&docs, ScanIssueKind::PermissionDenied, true).unwrap();
+        assert!(tcc.contains("Documents folder"), "{tcc}");
+        let trash = permission_hint(&home.join(".Trash"), ScanIssueKind::PermissionDenied, true)
+            .unwrap();
+        assert!(trash.contains("Full Disk Access"), "{trash}");
+        assert!(permission_hint(&docs, ScanIssueKind::Other, true).is_none());
+    }
+
+    #[test]
+    fn old_snapshots_without_issue_fields_still_parse() {
+        let json = r#"{"scanned_at":"2026-12-30T19:37:32-06:00","duration_ms":1,
+            "disks":[],"targets":[{"id":"t","name":"T","category":"c","description":"",
+            "enabled":true,"total_bytes":0,"threshold_bytes":1,"threshold_gb":1.0,
+            "match_count":0,"top_hits":[],"severity":"ok"}]}"#;
+        let snap: ScanSnapshot = serde_json::from_str(json).unwrap();
+        assert!(snap.root_issues.is_empty());
+        assert_eq!(snap.targets[0].unreadable_count, 0);
     }
 }

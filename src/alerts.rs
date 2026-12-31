@@ -272,7 +272,10 @@ mod tests {
                 match_count: 0,
                 top_hits: Vec::new(),
                 severity: Severity::Ok,
+                unreadable_count: 0,
+                unreadable: Vec::new(),
             }],
+            root_issues: Vec::new(),
         };
 
         // First warning triggers.
@@ -310,6 +313,7 @@ mod tests {
                 severity: Severity::Warning,
             }],
             targets: Vec::new(),
+            root_issues: Vec::new(),
         };
 
         let fired = engine.evaluate(&snap, &cfg);
