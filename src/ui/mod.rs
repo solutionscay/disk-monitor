@@ -11,7 +11,9 @@ use disk_monitor::scanner::{
 };
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, TitleBar,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::{Dialog, DialogFooter},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
@@ -21,11 +23,14 @@ use gpui_kit::component::{
     v_flex, window_border,
 };
 use gpui_kit::{
+    Focusable as _,
     AnyElement, App, Context, Div, Entity, FontWeight, IntoElement, Render, SharedString, Window,
     div, prelude::*, px, relative,
 };
 use harbor::*;
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -205,6 +210,8 @@ struct NoteForm {
     kind: NoteKind,
     pinned: bool,
     error: Option<String>,
+    /// The dialog asks "Delete this note?" in place of its normal buttons.
+    confirm_delete: bool,
 }
 
 pub struct DiskMonitorView {
@@ -252,7 +259,7 @@ impl DiskMonitorView {
             };
         }
 
-        let mut view = Self {
+        let view = Self {
             shared,
             tab: initial.tab.unwrap_or(ActiveTab::Overview),
             expanded_targets,
@@ -281,12 +288,17 @@ impl DiskMonitorView {
                     )
                 });
             }
-            view.note_form = Some(NoteForm {
-                subject,
-                editing: None,
-                kind: NoteKind::Procedure,
-                pinned: false,
-                error: None,
+            cx.defer_in(window, move |this, window, cx| {
+                let title = this.note_title_input.read(cx).value().to_string();
+                let body = this.note_body_input.read(cx).value().to_string();
+                this.open_note_form(subject, None, window, cx);
+                this.note_title_input
+                    .update(cx, |inp, cx| inp.set_value(title, window, cx));
+                this.note_body_input
+                    .update(cx, |inp, cx| inp.set_value(body, window, cx));
+                if let Some(form) = this.note_form.as_mut() {
+                    form.kind = NoteKind::Procedure;
+                }
             });
         }
         view
@@ -304,6 +316,7 @@ impl DiskMonitorView {
         cx.notify();
     }
 
+    /// Open the note dialog: edit `note`, or add a new note to `subject` when it is `None`.
     fn open_note_form(
         &mut self,
         subject: NoteSubject,
@@ -325,10 +338,210 @@ impl DiskMonitorView {
             pinned: note.as_ref().is_some_and(|n| n.pinned),
             editing: note.map(|n| n.id),
             error: None,
+            confirm_delete: false,
+        });
+
+        // The builder runs again on each render of the dialog layer; it reads the form
+        // from this view, so the dialog always shows the current state.
+        let view = cx.entity().downgrade();
+        let title_input = self.note_title_input.clone();
+        let focus_once = Rc::new(Cell::new(true));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_once.replace(false) {
+                title_input.focus_handle(cx).focus(window, cx);
+            }
+            match view.upgrade() {
+                Some(view) => view.update(cx, |this, cx| this.note_dialog(dialog, window, cx)),
+                None => dialog,
+            }
         });
         cx.notify();
     }
 
+    fn note_dialog(&mut self, dialog: Dialog, _window: &mut Window, cx: &mut Context<Self>) -> Dialog {
+        let Some(form) = self.note_form.as_ref() else {
+            return dialog;
+        };
+        let editing = form.editing.is_some();
+        let confirm_delete = form.confirm_delete;
+        let view = cx.entity().downgrade();
+        let ok_view = view.clone();
+        let cancel_view = view.clone();
+
+        let footer = if confirm_delete {
+            DialogFooter::new()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.0))
+                        .text_color(c(TEXT_2))
+                        .child("Delete this note?"),
+                )
+                .child(
+                    Button::new("note-keep")
+                        .small()
+                        .ghost()
+                        .label("Keep")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_confirm_delete(false, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("note-delete-confirm")
+                        .small()
+                        .danger()
+                        .label("Delete")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.delete_note_form(window, cx);
+                        })),
+                )
+        } else {
+            DialogFooter::new()
+                .when(editing, |f| {
+                    f.child(
+                        Button::new("note-delete")
+                            .small()
+                            .ghost()
+                            .label("Delete")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_confirm_delete(true, window, cx);
+                            })),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    Button::new("note-cancel")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_note_form(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("note-save")
+                        .small()
+                        .primary()
+                        .label(if editing { "Save" } else { "Add" })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_note_form(window, cx);
+                        })),
+                )
+        };
+
+        dialog
+            .title(if editing { "Edit note" } else { "Add note" })
+            .w(px(480.0))
+            // Enter (and Ctrl+Enter in the text) saves, or deletes while the delete
+            // question shows. The handlers close the dialog themselves.
+            .on_ok(move |_, window, cx| {
+                if let Some(view) = ok_view.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this.note_form.as_ref().is_some_and(|f| f.confirm_delete) {
+                            this.delete_note_form(window, cx);
+                        } else {
+                            this.save_note_form(window, cx);
+                        }
+                    });
+                }
+                false
+            })
+            // Esc backs out of the delete question first, then closes.
+            .on_cancel(move |_, window, cx| {
+                let Some(view) = cancel_view.upgrade() else {
+                    return true;
+                };
+                view.update(cx, |this, cx| {
+                    if this.note_form.as_ref().is_some_and(|f| f.confirm_delete) {
+                        this.set_confirm_delete(false, window, cx);
+                        false
+                    } else {
+                        this.note_form = None;
+                        cx.notify();
+                        true
+                    }
+                })
+            })
+            .on_close(move |_, _, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.note_form = None;
+                        cx.notify();
+                    });
+                }
+            })
+            .child(self.note_dialog_body(cx))
+            .footer(footer)
+    }
+
+    fn note_dialog_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(form) = self.note_form.as_ref() else {
+            return div().into_any_element();
+        };
+        v_flex()
+            .gap(px(10.0))
+            // Ctrl+Enter in the text area saves, like Enter in the title.
+            .on_action(|action: &gpui_kit::component::input::Enter, window, cx| {
+                if action.secondary {
+                    window.dispatch_action(
+                        Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
+                        cx,
+                    );
+                } else {
+                    cx.propagate();
+                }
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_wrap()
+                    .children(NoteKind::ALL.into_iter().map(|kind| {
+                        Button::new(SharedString::from(format!("note-kind-{}", kind.as_str())))
+                            .xsmall()
+                            .ghost()
+                            .selected(form.kind == kind)
+                            .label(kind.as_str())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(f) = this.note_form.as_mut() {
+                                    f.kind = kind;
+                                }
+                                cx.notify();
+                                window.refresh();
+                            }))
+                    }))
+                    .child(div().flex_1())
+                    .child(
+                        Switch::new("note-pinned")
+                            .xsmall()
+                            .checked(form.pinned)
+                            .label("Pinned")
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                if let Some(f) = this.note_form.as_mut() {
+                                    f.pinned = *checked;
+                                }
+                                cx.notify();
+                                window.refresh();
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.note_title_input))
+            .child(Textarea::new(&self.note_body_input).h(px(120.0)))
+            .when_some(form.error.clone(), |d, err| {
+                d.child(div().text_size(px(12.0)).text_color(c(ERROR_TEXT)).child(err))
+            })
+            .into_any_element()
+    }
+
+    fn set_confirm_delete(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = self.note_form.as_mut() {
+            form.confirm_delete = on;
+        }
+        cx.notify();
+        window.refresh();
+    }
+
+    /// Save the dialog's note through the config lock, then close the dialog.
     fn save_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.note_form.as_ref() else {
             return;
@@ -340,6 +553,7 @@ impl DiskMonitorView {
                 form.error = Some("Enter a title.".into());
             }
             cx.notify();
+            window.refresh();
             return;
         }
         let (subject, editing, kind, pinned) =
@@ -361,16 +575,22 @@ impl DiskMonitorView {
         self.close_note_form(window, cx);
     }
 
+    fn delete_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.note_form.as_ref().and_then(|f| f.editing.clone()) {
+            self.mutate_config(cx, false, move |cfg| {
+                cfg.remove_note(&id);
+            });
+        }
+        self.close_note_form(window, cx);
+    }
+
     fn close_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.note_form = None;
-        self.note_title_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.note_body_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        window.close_dialog(cx);
         cx.notify();
     }
 
-    /// Notes on one disk or target, with edit/remove buttons and the add/edit form.
+    /// Notes on one disk or target. Edit and Add note open the note dialog.
     fn render_notes_panel(
         &self,
         subject: &NoteSubject,
@@ -382,12 +602,6 @@ impl DiskMonitorView {
             NoteSubject::Disk(m) => format!("disk-{m}"),
             NoteSubject::Target(id) => format!("target-{id}"),
         };
-        let form_here = self
-            .note_form
-            .as_ref()
-            .filter(|f| &f.subject == subject);
-        let editing_id = form_here.and_then(|f| f.editing.clone());
-
         let mut panel = v_flex().pt(px(6.0)).gap(px(6.0)).child(
             h_flex()
                 .items_center()
@@ -402,29 +616,21 @@ impl DiskMonitorView {
                             n => format!("{n} notes"),
                         }),
                 )
-                .when(form_here.is_none(), |d| {
+                .child({
                     let subject = subject.clone();
-                    d.child(
-                        Button::new(SharedString::from(format!("add-note-{key}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .label("Add note")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_note_form(subject.clone(), None, window, cx);
-                            })),
-                    )
+                    Button::new(SharedString::from(format!("add-note-{key}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .label("Add note")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_note_form(subject.clone(), None, window, cx);
+                        }))
                 }),
         );
 
         for note in notes {
-            if editing_id.as_deref() == Some(note.id.as_str()) {
-                continue;
-            }
             panel = panel.child(self.render_note(&note, cx));
-        }
-        if let Some(form) = form_here {
-            panel = panel.child(self.render_note_form(form, &key, cx));
         }
         panel.into_any_element()
     }
@@ -474,18 +680,7 @@ impl DiskMonitorView {
                                 );
                             })),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!("rm-note-{id}")))
-                            .xsmall()
-                            .ghost()
-                            .label("Remove")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let id = id.clone();
-                                this.mutate_config(cx, false, move |cfg| {
-                                    cfg.remove_note(&id);
-                                });
-                            })),
-                    ),
+                    ,
             )
             .child(
                 div()
@@ -499,75 +694,6 @@ impl DiskMonitorView {
                     .text_color(c(TEXT_2))
                     .child(line.to_string())
             }))
-            .into_any_element()
-    }
-
-    fn render_note_form(&self, form: &NoteForm, key: &str, cx: &mut Context<Self>) -> AnyElement {
-        let pinned = form.pinned;
-        v_flex()
-            .gap(px(6.0))
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .bg(c(BG_RAISED))
-            .child(
-                h_flex()
-                    .gap(px(4.0))
-                    .flex_wrap()
-                    .children(NoteKind::ALL.into_iter().map(|kind| {
-                        Button::new(SharedString::from(format!("kind-{key}-{}", kind.as_str())))
-                            .xsmall()
-                            .ghost()
-                            .selected(form.kind == kind)
-                            .label(kind.as_str())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(f) = this.note_form.as_mut() {
-                                    f.kind = kind;
-                                }
-                                cx.notify();
-                            }))
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        Switch::new(SharedString::from(format!("pin-{key}")))
-                            .xsmall()
-                            .checked(pinned)
-                            .label("Pinned")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Some(f) = this.note_form.as_mut() {
-                                    f.pinned = *checked;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(Input::new(&self.note_title_input).small())
-            .child(Textarea::new(&self.note_body_input).h(px(72.0)))
-            .when_some(form.error.clone(), |d, err| {
-                d.child(div().text_size(px(12.0)).text_color(c(ERROR_TEXT)).child(err))
-            })
-            .child(
-                h_flex()
-                    .gap(px(6.0))
-                    .justify_end()
-                    .child(
-                        Button::new(SharedString::from(format!("cancel-note-{key}")))
-                            .xsmall()
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_note_form(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("save-note-{key}")))
-                            .xsmall()
-                            .primary()
-                            .label(if form.editing.is_some() { "Save" } else { "Add" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_note_form(window, cx);
-                            })),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -972,18 +1098,20 @@ impl DiskMonitorView {
                     .border_b_1()
                     .border_color(c(RULE))
                     .when(expanded, |d| d.bg(row_sel()))
-                    .when(can_open, |d| {
-                        d.cursor_pointer()
-                            .when(!expanded, |d| d.hover(|s| s.bg(hover())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.expanded_targets.remove(&target_id) {
-                                    this.expanded_targets.insert(target_id.clone());
-                                }
-                                cx.notify();
-                            }))
-                    })
+                    .when(can_open && !expanded, |d| d.hover(|s| s.bg(hover())))
                     .child(
+                        // Only the header opens and closes the row, so clicks in the open
+                        // part (notes, buttons) never close it.
                         h_flex()
+                            .id(SharedString::from(format!("target-head-{}", target.id)))
+                            .when(can_open, |d| {
+                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_targets.remove(&target_id) {
+                                        this.expanded_targets.insert(target_id.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                            })
                             .items_center()
                             .gap(px(10.0))
                             .child(
