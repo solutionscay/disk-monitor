@@ -1261,7 +1261,11 @@ impl DiskMonitorView {
             )
             .child(
                 row()
-                    .child(label_cell("Keep running in the tray when the window closes"))
+                    .child(label_cell(if cfg!(target_os = "macos") {
+                        "Keep running in the menu bar when the window closes"
+                    } else {
+                        "Keep running in the tray when the window closes"
+                    }))
                     .child(
                         Switch::new("toggle-bg")
                             .small()
@@ -1597,9 +1601,9 @@ impl Render for DiskMonitorView {
                                 .child(footer_left),
                         )
                         .child(div().flex_none().child(if config.run_in_background {
-                            "Read only · Runs in the tray"
+                            format!("Read only · Runs in the {}", crate::tray::TRAY_NAME)
                         } else {
-                            "Read only · Quits on close"
+                            "Read only · Quits on close".to_string()
                         })),
                 ),
         )
