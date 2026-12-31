@@ -109,17 +109,18 @@ pub fn is_refreshing() -> bool {
 }
 
 /// Start a background refresh if the cache is older than `max_age` and none runs. Calls
-/// `on_done` when the refresh finishes. Returns at once.
-pub fn refresh_in_background(max_age: Duration, on_done: impl FnOnce() + Send + 'static) {
+/// `on_done` with the new cache when the refresh finishes, also when it failed (the cache
+/// then holds the error). Returns at once.
+pub fn refresh_in_background(max_age: Duration, on_done: impl FnOnce(DockerCache) + Send + 'static) {
     if !read_cache().is_stale(max_age) || REFRESHING.swap(true, Ordering::AcqRel) {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("disk-monitor-docker".into())
         .spawn(move || {
-            refresh_now();
+            let cache = refresh_now();
             REFRESHING.store(false, Ordering::Release);
-            on_done();
+            on_done(cache);
         });
     if spawned.is_err() {
         REFRESHING.store(false, Ordering::Release);

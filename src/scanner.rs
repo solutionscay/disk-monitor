@@ -676,7 +676,15 @@ fn scan_explicit_paths(paths: &[String], issues: &mut IssueLog) -> Vec<TargetHit
 /// Add the Docker size that the daemon gave (see [`crate::docker`]), or say why there is none.
 /// This reads only the cache file, so a slow daemon never makes a scan wait.
 fn docker_size_from_cache(path: &Path, hits: &mut Vec<TargetHit>, issues: &mut IssueLog) {
-    let cache = crate::docker::read_cache();
+    docker_size_from(&crate::docker::read_cache(), path, hits, issues);
+}
+
+fn docker_size_from(
+    cache: &crate::docker::DockerCache,
+    path: &Path,
+    hits: &mut Vec<TargetHit>,
+    issues: &mut IssueLog,
+) {
     if let Some(usage) = &cache.usage {
         hits.push(TargetHit {
             path: path.to_path_buf(),
@@ -703,6 +711,72 @@ fn docker_size_from_cache(path: &Path, hits: &mut Vec<TargetHit>, issues: &mut I
         };
         issues.record(path, ScanIssueKind::Other, message, Some(refresh_hint.into()));
     }
+}
+
+/// Put a new Docker refresh result into the targets that use the Docker daemon, without a
+/// scan: in each such target, only the Docker size and the Docker message change; the
+/// target's other paths (for example local Podman storage) keep their measurements. Then
+/// severities and order are recomputed. Returns true if a target changed.
+pub fn apply_docker_cache(
+    snapshot: &mut ScanSnapshot,
+    config: &AppConfig,
+    cache: &crate::docker::DockerCache,
+    max_hits: Option<usize>,
+) -> bool {
+    let mut changed = false;
+    for target in config.targets.iter().filter(|t| t.enabled) {
+        let WatchKind::Paths { paths } = &target.kind else {
+            continue;
+        };
+        let docker_paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| expand_tilde(p))
+            .filter(|p| crate::docker::needs_daemon(p))
+            .collect();
+        if docker_paths.is_empty() {
+            continue;
+        }
+        let Some(report) = snapshot
+            .targets
+            .iter_mut()
+            .find(|r| r.id == target.id && r.enabled)
+        else {
+            continue;
+        };
+        for path in &docker_paths {
+            // Take out the old Docker size and message.
+            let is_docker_hit = |h: &TargetHit| &h.path == path && h.source.is_some();
+            let old_bytes: u64 = report.top_hits.iter().filter(|h| is_docker_hit(h)).map(|h| h.bytes).sum();
+            let old_hits = report.top_hits.iter().filter(|h| is_docker_hit(h)).count();
+            report.top_hits.retain(|h| !is_docker_hit(h));
+            let is_docker_issue = |i: &ScanIssue| &i.path == path && i.kind == ScanIssueKind::Other;
+            let old_issues = report.unreadable.iter().filter(|i| is_docker_issue(i)).count();
+            report.unreadable.retain(|i| !is_docker_issue(i));
+            report.total_bytes = report.total_bytes.saturating_sub(old_bytes);
+            report.match_count = report.match_count.saturating_sub(old_hits);
+            report.unreadable_count = report.unreadable_count.saturating_sub(old_issues);
+
+            // Put in the new ones.
+            let mut hits = Vec::new();
+            let mut issues = IssueLog::default();
+            docker_size_from(cache, path, &mut hits, &mut issues);
+            report.total_bytes += hits.iter().map(|h| h.bytes).sum::<u64>();
+            report.match_count += hits.len();
+            report.top_hits.extend(hits);
+            report.unreadable_count += issues.count;
+            report.unreadable.extend(issues.kept);
+        }
+        report.top_hits.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        if let Some(limit) = max_hits {
+            report.top_hits.truncate(limit);
+        }
+        report.severity = target_severity(report.total_bytes, report.threshold_bytes);
+        changed = true;
+    }
+    if changed {
+        sort_targets(&mut snapshot.targets);
+    }
+    changed
 }
 
 fn scan_project_patterns(
@@ -1098,6 +1172,72 @@ mod tests {
         // A newly enabled target has no measurement: that needs a scan.
         config.targets[0].enabled = true;
         assert!(!reclassify(&mut snap, &config));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 3: a Docker refresh changes only the Docker part of a target. The
+    /// target's local paths keep their measurements, and a failed refresh shows its error.
+    #[test]
+    fn docker_refresh_updates_only_the_docker_part() {
+        use crate::config::{WatchKind, WatchTarget};
+        use crate::docker::{DOCKER_ROOT, DockerCache, DockerUsage, needs_daemon};
+        if !needs_daemon(Path::new(DOCKER_ROOT)) {
+            return; // Only where the daemon is needed: Linux, Docker root not readable.
+        }
+        let dir = std::env::temp_dir().join(format!("disk-monitor-dockerpart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), vec![1u8; 10_000]).unwrap();
+        let mut config = AppConfig::default();
+        config.targets = vec![WatchTarget {
+            id: "containers".into(),
+            name: "Containers".into(),
+            category: String::new(),
+            description: String::new(),
+            enabled: true,
+            threshold_gb: 15.0,
+            builtin: false,
+            kind: WatchKind::Paths {
+                paths: vec![dir.display().to_string(), DOCKER_ROOT.into()],
+            },
+        }];
+        let mut snap = run_scan(&config);
+        let local = |s: &ScanSnapshot| {
+            s.targets[0].top_hits.iter().filter(|h| h.source.is_none()).map(|h| h.bytes).sum::<u64>()
+        };
+        let local_bytes = local(&snap);
+        assert!(local_bytes > 0);
+
+        let now = Local::now();
+        let ok = DockerCache {
+            usage: Some(DockerUsage { bytes: 40 * (1 << 30), measured_at: now, parts: vec![] }),
+            error: None,
+            checked_at: Some(now),
+        };
+        assert!(apply_docker_cache(&mut snap, &config, &ok, Some(25)));
+        let t = &snap.targets[0];
+        assert_eq!(local(&snap), local_bytes, "local path kept");
+        assert_eq!(t.total_bytes, local_bytes + 40 * (1 << 30));
+        assert_eq!(t.severity, Severity::Critical);
+        assert!(t.unreadable.iter().all(|i| i.path != Path::new(DOCKER_ROOT)));
+
+        // A failed refresh after a good one keeps the old size and says so.
+        let failed = DockerCache { error: Some("daemon down".into()), ..ok.clone() };
+        assert!(apply_docker_cache(&mut snap, &config, &failed, Some(25)));
+        let t = &snap.targets[0];
+        assert_eq!(t.total_bytes, local_bytes + 40 * (1 << 30));
+        assert_eq!(t.top_hits.iter().filter(|h| h.source.is_some()).count(), 1, "no double count");
+        assert!(t.unreadable.iter().any(|i| i.message.contains("daemon down")));
+        assert_eq!(t.unreadable_count, t.unreadable.len());
+
+        // A failed refresh with no size: local bytes only, and the error.
+        let none = DockerCache { usage: None, error: Some("no docker".into()), checked_at: Some(now) };
+        assert!(apply_docker_cache(&mut snap, &config, &none, Some(25)));
+        let t = &snap.targets[0];
+        assert_eq!(t.total_bytes, local_bytes);
+        assert_eq!(t.severity, Severity::Ok);
+        assert_eq!(t.unreadable.iter().filter(|i| i.message.contains("no docker")).count(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

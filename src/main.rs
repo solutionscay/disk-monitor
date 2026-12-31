@@ -359,23 +359,35 @@ fn spawn_background_scanner(
     thread::Builder::new()
         .name("disk-monitor-scanner".into())
         .spawn(move || {
-            let mut request = ScanRequest::Scan;
+            // Work to do. Kept apart, so a Docker result never stands in for a manual or
+            // config scan, and a scan or reclassify never drops a Docker result.
+            let mut pending = PendingScan {
+                scan: true,
+                ..Default::default()
+            };
             let mut last_scan = std::time::Instant::now();
+            // The newest Docker refresh that the snapshot already contains.
+            let mut docker_used: Option<chrono::DateTime<chrono::Local>> = None;
             loop {
-                match request {
-                    ScanRequest::Scan => {
-                        run_full_scan(&shared, &notify_tx, &config_jobs);
-                        last_scan = std::time::Instant::now();
-                    }
-                    ScanRequest::Reclassify => {
-                        // New thresholds or watches: reuse the last measurements. Scan only
-                        // if there are none, or an enabled target has none.
-                        if !reclassify_last_scan(&shared, &notify_tx) {
-                            run_full_scan(&shared, &notify_tx, &config_jobs);
-                            last_scan = std::time::Instant::now();
-                        }
-                    }
-                    ScanRequest::Reschedule => {}
+                let work = std::mem::take(&mut pending);
+                let mut scanned = false;
+                if work.scan {
+                    scanned = true;
+                } else if work.reclassify {
+                    // New thresholds or watches: reuse the last measurements. Scan only
+                    // if there are none, or an enabled target has none.
+                    scanned = !reclassify_last_scan(&shared, &notify_tx);
+                }
+                if scanned {
+                    // The walk reads the Docker cache: whatever is in it now is used.
+                    docker_used = disk_monitor::docker::read_cache().checked_at;
+                    run_full_scan(&shared, &notify_tx, &config_jobs);
+                    last_scan = std::time::Instant::now();
+                } else if let Some(id) = work.docker
+                    && docker_used.is_none_or(|used| id > used)
+                    && apply_docker_refresh(&shared, &notify_tx)
+                {
+                    docker_used = Some(id);
                 }
 
                 let interval = shared
@@ -384,22 +396,67 @@ fn spawn_background_scanner(
                     .unwrap_or(900);
                 let wait = (last_scan + Duration::from_secs(interval))
                     .saturating_duration_since(std::time::Instant::now());
-                request = match scan_rx.recv_timeout(wait) {
-                    // Several requests may be queued: do the biggest one once.
-                    Ok(first) => scan_rx.try_iter().fold(first, |a, b| match (a, b) {
-                        (ScanRequest::Scan, _) | (_, ScanRequest::Scan) => ScanRequest::Scan,
-                        (ScanRequest::Reclassify, _) | (_, ScanRequest::Reclassify) => {
-                            ScanRequest::Reclassify
+                match scan_rx.recv_timeout(wait) {
+                    Ok(first) => {
+                        pending.add(first);
+                        for request in scan_rx.try_iter() {
+                            pending.add(request);
                         }
-                        _ => ScanRequest::Reschedule,
-                    }),
-                    Err(mpsc::RecvTimeoutError::Timeout) => ScanRequest::Scan,
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => pending.scan = true,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
+                }
             }
         })
         .expect("failed to spawn scanner thread");
 }
+
+/// Requests waiting for the scanner thread.
+#[derive(Default)]
+struct PendingScan {
+    scan: bool,
+    reclassify: bool,
+    /// The newest Docker refresh id received.
+    docker: Option<chrono::DateTime<chrono::Local>>,
+}
+
+impl PendingScan {
+    fn add(&mut self, request: ScanRequest) {
+        match request {
+            ScanRequest::Scan => self.scan = true,
+            ScanRequest::Reclassify => self.reclassify = true,
+            // The wait is computed again after every wake-up.
+            ScanRequest::Reschedule => {}
+            ScanRequest::Docker(id) => {
+                self.docker = Some(self.docker.map_or(id, |d| d.max(id)));
+            }
+        }
+    }
+}
+
+/// Put the newest Docker refresh result into the Docker targets of the last snapshot and
+/// publish it. No walk. Returns false if there is no snapshot yet (the first scan will read
+/// the result).
+fn apply_docker_refresh(
+    shared: &Arc<Mutex<SharedMonitor>>,
+    notify_tx: &mpsc::Sender<AlertEvent>,
+) -> bool {
+    let (cfg, snapshot) = {
+        let guard = shared.lock().unwrap();
+        (guard.config.clone(), guard.snapshot.clone())
+    };
+    let Some(mut snapshot) = snapshot else {
+        return false;
+    };
+    let cache = disk_monitor::docker::read_cache();
+    if disk_monitor::scanner::apply_docker_cache(&mut snapshot, &cfg, &cache, Some(SCAN_HITS)) {
+        publish_snapshot(shared, notify_tx, snapshot);
+    }
+    true
+}
+
+/// Largest paths kept per target in the app's snapshot.
+const SCAN_HITS: usize = 25;
 
 /// Walk the disks and targets with the newest settings, then publish the result.
 fn run_full_scan(
@@ -417,19 +474,20 @@ fn run_full_scan(
         guard.config.clone()
     };
 
-    // Docker storage needs the daemon, which can be slow: measure it in the
-    // background, and scan again when the new size is in the cache.
+    // Docker storage needs the daemon, which can be slow: measure it in the background.
+    // The result updates only the Docker targets (ScanRequest::Docker), never all of them.
     if docker_needs_daemon(&cfg) {
-        let rescan = shared.lock().unwrap().scan_trigger.clone();
-        disk_monitor::docker::refresh_in_background(disk_monitor::docker::MAX_AGE, move || {
-            let _ = rescan.send(ScanRequest::Scan);
+        let requests = shared.lock().unwrap().scan_trigger.clone();
+        disk_monitor::docker::refresh_in_background(disk_monitor::docker::MAX_AGE, move |cache| {
+            let id = cache.checked_at.unwrap_or_else(chrono::Local::now);
+            let _ = requests.send(ScanRequest::Docker(id));
         });
     }
 
     let snapshot = run_scan_with_options(
         &cfg,
         ScanOptions {
-            max_hits_per_target: Some(25),
+            max_hits_per_target: Some(SCAN_HITS),
         },
     );
     publish_snapshot(shared, notify_tx, snapshot);

@@ -10,6 +10,7 @@ use crate::tray::TrayController;
 use disk_monitor::config::{
     AppConfig, ChangeEffect, ConfigFingerprint, ConfigUpdateError, update_config_at,
 };
+use chrono::{DateTime, Local};
 use disk_monitor::scanner::ScanSnapshot;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +47,9 @@ pub enum ScanRequest {
     Reclassify,
     /// The scan interval changed: wait for the new deadline.
     Reschedule,
+    /// A Docker size refresh finished; its id is the cache's `checked_at`. Update only the
+    /// targets that use the Docker daemon, unless a scan already used this result.
+    Docker(DateTime<Local>),
 }
 
 /// A settings change from the window.
