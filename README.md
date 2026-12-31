@@ -31,6 +31,7 @@ It runs on Linux and macOS. A command-line tool, `disk-monitor-cli`, uses the sa
 - Notes: You can attach notes to a disk or a target. A note can record a decision, a cleanup procedure, a warning or the result of a cleanup. The app and the CLI show the notes next to the data. In the window, open a row and use **Add note** or **Edit**. A dialog opens, where you can change the note, pin it or delete it.
 - Unreadable folders: If the scanner cannot read a folder, the app shows the folder and the reason. It does not count the folder as 0 bytes.
 - Background mode: When you close the window, the scanner continues to run. The menu bar item (macOS) or the tray icon (Linux) shows the status and opens the window again. The alert history is in the **Alerts** tab.
+- Notifications: disks send a desktop notification at their warning and critical percentages (80 % and 90 % by default). Targets notify too, unless you turn off "Notify about watch targets, not only disks" in Settings, or run `disk-monitor-cli config set --target-notifications false`. Then only disks notify and set the tray icon. Targets are still measured, colored and listed in the Alerts tab.
 
 <img src="docs/screenshots/alerts.png" alt="Alert history" width="600">
 

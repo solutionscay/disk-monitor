@@ -373,6 +373,10 @@ fn handle_config_cmd(args: &[String], json: bool) {
                     cfg.desktop_notifications = v;
                     changed = true;
                 }
+                if let Some(v) = parse_bool_flag(args, "--target-notifications") {
+                    cfg.target_notifications = v;
+                    changed = true;
+                }
                 if let Some(v) = parse_bool_flag(args, "--background") {
                     cfg.run_in_background = v;
                     changed = true;
@@ -1398,6 +1402,8 @@ SUBCOMMANDS:
       --scan-interval <minutes>      Background scan interval
       --alert-cooldown <minutes>     Notification cooldown
       --notifications <true|false>   Enable/disable desktop notifications
+      --target-notifications <true|false>
+                                     false: only disks notify and set the tray state
       --background <true|false>      Keep running in tray when window closes
       --max-depth <1-20>             Project root scan depth
 

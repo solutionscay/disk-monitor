@@ -532,12 +532,12 @@ fn publish_snapshot(
     let _ = save_latest_snapshot(&snapshot);
 
     // The tray call can block (ksni talks to D-Bus), so make it without the lock.
-    let tray_summary = format_tray_summary(&snapshot);
-    let tray_severity = snapshot.worst_severity();
-    let (to_notify, tray) = {
+    let (to_notify, tray, tray_summary, tray_severity) = {
         let mut guard = shared.lock().unwrap();
         let state = &mut *guard;
         let fired = state.alerts.evaluate(&snapshot, &state.config);
+        let (tray_severity, tray_alerts) = alerts::tray_status(&snapshot, &state.config);
+        let tray_summary = format_tray_summary(&snapshot, tray_severity, tray_alerts);
         let tray = state.tray.clone();
         state.snapshot = Some(Arc::new(snapshot));
         state.scanning = false;
@@ -548,7 +548,7 @@ fn publish_snapshot(
         } else {
             Vec::new()
         };
-        (fired, tray)
+        (fired, tray, tray_summary, tray_severity)
     };
 
     if let Some(tray) = tray {
@@ -571,10 +571,9 @@ fn docker_needs_daemon(cfg: &disk_monitor::config::AppConfig) -> bool {
     })
 }
 
-fn format_tray_summary(snap: &ScanSnapshot) -> String {
-    let alerts = snap.active_alert_count();
+fn format_tray_summary(snap: &ScanSnapshot, severity: Severity, alerts: usize) -> String {
     let watched = format_bytes(snap.total_watched_bytes());
-    match snap.worst_severity() {
+    match severity {
         Severity::Ok => format!("All clear · {watched} watched"),
         Severity::Warning => format!("{alerts} warning(s) · {watched} watched"),
         Severity::Critical => format!("{alerts} critical alert(s) · {watched} watched"),

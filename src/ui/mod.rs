@@ -1340,6 +1340,19 @@ impl DiskMonitorView {
             )
             .child(
                 row()
+                    .child(label_cell("Notify about watch targets, not only disks"))
+                    .child(
+                        Switch::new("toggle-target-notify")
+                            .small()
+                            .checked(config.target_notifications)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let val = *checked;
+                                this.mutate_config(cx, move |c| c.target_notifications = val);
+                            })),
+                    ),
+            )
+            .child(
+                row()
                     .child(label_cell(if cfg!(target_os = "macos") {
                         "Keep running in the menu bar when the window closes"
                     } else {

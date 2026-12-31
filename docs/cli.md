@@ -21,6 +21,7 @@ If the app did no scan, `latest` does a new scan.
 disk-monitor-cli config status                     # paths and current settings
 disk-monitor-cli config init --presets --detect-roots
 disk-monitor-cli config set --disk-warn 80 --disk-critical 90
+disk-monitor-cli config set --target-notifications false   # only disks notify
 disk-monitor-cli config root add ~/code
 disk-monitor-cli config target disable xdg-cache
 disk-monitor-cli config target threshold rust-target 30

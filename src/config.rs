@@ -62,6 +62,10 @@ pub struct AppConfig {
     pub alert_cooldown_minutes: u64,
     /// Whether to send OS desktop notifications on threshold breaches.
     pub desktop_notifications: bool,
+    /// Whether watch targets notify too. When false, only disks send notifications and set
+    /// the tray state; targets are still scanned, shown and listed in the alert history.
+    #[serde(default = "default_true")]
+    pub target_notifications: bool,
     /// Keep running in the background (tray) when the window is closed.
     pub run_in_background: bool,
     /// Max directory depth when scanning `project_roots` for project artifacts.
@@ -309,6 +313,7 @@ impl Default for AppConfig {
             scan_interval_minutes: 15,
             alert_cooldown_minutes: 60,
             desktop_notifications: true,
+            target_notifications: true,
             run_in_background: true,
             project_scan_max_depth: 5,
             project_roots: Vec::new(),
@@ -602,7 +607,9 @@ impl ChangeEffect {
             && (old.disk_warn_percent != new.disk_warn_percent
                 || old.disk_critical_percent != new.disk_critical_percent
                 || old.disks != new.disks
-                || old.targets != new.targets);
+                || old.targets != new.targets
+                // What notifies decides the tray state.
+                || old.target_notifications != new.target_notifications);
         Self {
             scan,
             reclassify,
@@ -883,6 +890,7 @@ project_roots = []
 targets = []
 "#;
         let cfg: AppConfig = toml::from_str(old).expect("old config parses");
+        assert!(cfg.target_notifications, "targets notify unless the setting says otherwise");
         assert!(cfg.notes.is_empty());
         assert!(cfg.disks.is_empty());
     }
@@ -958,6 +966,7 @@ targets = []
         );
         // Thresholds, watches, disabled or removed targets: reclassify.
         assert_eq!(effect(&|c| c.disk_warn_percent -= 5), reclassify);
+        assert_eq!(effect(&|c| c.target_notifications = false), reclassify);
         assert_eq!(effect(&|c| c.disk_settings_mut("/").enabled = false), reclassify);
         assert_eq!(effect(&|c| c.targets[0].threshold_gb += 1.0), reclassify);
         assert_eq!(effect(&|c| c.targets[0].enabled = false), reclassify);
