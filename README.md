@@ -135,3 +135,7 @@ Settings are saved automatically to:
 `disk-monitor-cli config status` prints the paths in use.
 
 You can edit settings from the **Settings** tab in the UI, with `disk-monitor-cli config`, or directly in `config.toml`. The running app picks up changes to the file within a few seconds and rescans.
+
+## License
+
+MIT. See [LICENSE](LICENSE). The bundled Inter and JetBrains Mono fonts are under the SIL Open Font License (`assets/fonts/*-OFL.txt`).
