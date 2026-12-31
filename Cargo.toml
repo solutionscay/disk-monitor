@@ -27,6 +27,15 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 
+# Distributed builds (cargo install, install-macos.sh) drop the symbol tables. Build
+# `--profile release-unstripped` for a copy with symbols, to read crash backtraces.
+[profile.release]
+strip = "symbols"
+
+[profile.release-unstripped]
+inherits = "release"
+strip = "none"
+
 [profile.dev.package.gpui]
 opt-level = 3
 
