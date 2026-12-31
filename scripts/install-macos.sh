@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
 # Build Disk Monitor and install it on macOS.
 #
-#   scripts/install-macos.sh [--start] [--login-item] [--prefix DIR]
+#   scripts/install-macos.sh [--start] [--login-item] [--prefix DIR] [--identity ID]
 #
 # Installs:
 #   ~/Applications/Disk Monitor.app   the GUI (bundle id com.solutionscay.disk-monitor)
 #   ~/.cargo/bin/disk-monitor-cli     the CLI (via cargo install)
 #
-# The bundle is signed ad hoc with a designated requirement on its bundle identifier
-# instead of the default code hash. macOS privacy permissions (Documents, removable
-# volumes, Full Disk Access) are stored against that requirement, so they stay valid
-# when you rebuild and reinstall.
+# Signing: the bundle is signed with a code-signing certificate from your keychain
+# (--identity, $DISK_MONITOR_SIGN_IDENTITY, or the first "Developer ID Application" /
+# "Apple Development" identity found). Its designated requirement is bound to the bundle id
+# AND that certificate, so macOS privacy permissions survive rebuilds and no other program
+# can claim them. With no identity, the bundle is signed ad hoc: its requirement is the code
+# hash, and macOS asks for permissions again after every rebuild.
 set -euo pipefail
 
 BUNDLE_ID="com.solutionscay.disk-monitor"
 APP_NAME="Disk Monitor"
 PREFIX="$HOME/Applications"
+IDENTITY="${DISK_MONITOR_SIGN_IDENTITY:-}"
 START=0
 LOGIN_ITEM=0
 
@@ -24,7 +27,8 @@ while [[ $# -gt 0 ]]; do
     --start) START=1 ;;
     --login-item) LOGIN_ITEM=1 ;;
     --prefix) PREFIX="$2"; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    --identity) IDENTITY="$2"; shift ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -64,9 +68,22 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-echo "==> Signing (ad hoc, designated requirement: identifier \"$BUNDLE_ID\")"
-codesign --force --sign - -r="designated => identifier \"$BUNDLE_ID\"" "$APP"
+if [[ -z "$IDENTITY" ]]; then
+  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+    | grep -E '"(Developer ID Application|Apple Development):' \
+    | head -1 | awk '{print $2}' || true)"
+fi
+if [[ -n "$IDENTITY" ]]; then
+  echo "==> Signing with identity $IDENTITY"
+  codesign --force --sign "$IDENTITY" --timestamp=none "$APP"
+else
+  echo "==> No code-signing identity found: signing ad hoc."
+  echo "    macOS will ask for privacy permissions again after each rebuild."
+  echo "    Do not give an ad hoc build Full Disk Access."
+  codesign --force --sign - "$APP"
+fi
 codesign --verify --strict "$APP"
+echo "    $(codesign -dr - "$APP" 2>&1 | grep designated)"
 
 # Register with LaunchServices so `open` and notifications find the bundle id.
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
@@ -91,7 +108,7 @@ Start:   open "$APP"
 Config:  ~/Library/Application Support/$BUNDLE_ID/config.toml
 Cache:   ~/Library/Caches/$BUNDLE_ID/latest.json
 
-macOS may ask once for access to Documents, Desktop, Downloads or removable volumes,
+macOS may ask for access to Documents, Desktop, Downloads or removable volumes,
 depending on your project roots. To measure the Trash, add the app to
-System Settings > Privacy & Security > Full Disk Access.
+System Settings > Privacy & Security > Full Disk Access (certificate-signed builds only).
 MSG
