@@ -335,6 +335,15 @@ fn is_ignored_fs(fs_type: &str, mount_point: &str) -> bool {
     mount_point.starts_with("/snap/")
         || mount_point.starts_with("/run/user/")
         || mount_point.starts_with("/var/lib/docker/")
+        || is_macos_system_volume(mount_point)
+}
+
+/// On macOS the startup disk is a read-only system volume at `/` plus a data volume at
+/// `/System/Volumes/Data` (and helper volumes like Preboot and VM) in the same APFS
+/// container. They share one pool of space, so listing them would show the startup disk
+/// several times. `/` stands for the startup disk.
+fn is_macos_system_volume(mount_point: &str) -> bool {
+    cfg!(target_os = "macos") && mount_point.starts_with("/System/Volumes/")
 }
 
 pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
@@ -693,6 +702,24 @@ pub fn display_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_system_volumes_are_hidden() {
+        assert_eq!(
+            is_ignored_fs("apfs", "/System/Volumes/Data"),
+            cfg!(target_os = "macos")
+        );
+        assert!(!is_ignored_fs("apfs", "/"));
+        assert!(!is_ignored_fs("apfs", "/Volumes/External"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_startup_disk_is_listed_once() {
+        let disks = scan_disks(&AppConfig::default());
+        assert!(disks.iter().any(|d| d.mount_point == "/"));
+        assert!(!disks.iter().any(|d| d.mount_point.starts_with("/System/Volumes/")));
+    }
 
     #[test]
     fn format_bytes_scales_cleanly() {
