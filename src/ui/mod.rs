@@ -3,7 +3,8 @@ pub mod harbor;
 use crate::alerts::AlertEngine;
 use crate::tray::TrayController;
 use disk_monitor::config::{
-    AppConfig, ConfigFingerprint, WatchKind, WatchTarget, config_path, default_watch_targets,
+    AppConfig, ConfigFingerprint, Note, NoteKind, NoteSubject, WatchKind, WatchTarget,
+    config_path, default_watch_targets,
 };
 use disk_monitor::scanner::{
     DiskReport, ScanIssue, ScanSnapshot, Severity, TargetReport, display_path, format_bytes,
@@ -12,10 +13,11 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     switch::Switch,
     tab::{Tab, TabBar},
+    Selectable as _,
     v_flex, window_border,
 };
 use gpui_kit::{
@@ -109,10 +111,24 @@ enum NewTargetMode {
     ProjectPattern,
 }
 
+/// The note being added or edited in the window.
+struct NoteForm {
+    subject: NoteSubject,
+    /// Id of the note being edited; `None` adds a new note.
+    editing: Option<String>,
+    kind: NoteKind,
+    pinned: bool,
+    error: Option<String>,
+}
+
 pub struct DiskMonitorView {
     shared: Arc<Mutex<SharedMonitor>>,
     tab: ActiveTab,
     expanded_targets: HashSet<String>,
+    expanded_disks: HashSet<String>,
+    note_form: Option<NoteForm>,
+    note_title_input: Entity<InputState>,
+    note_body_input: Entity<TextareaState>,
     root_input: Entity<InputState>,
     target_name_input: Entity<InputState>,
     target_value_input: Entity<InputState>,
@@ -135,10 +151,19 @@ impl DiskMonitorView {
             InputState::new(window, cx).placeholder("Path (~/.cache/zig) or dir name")
         });
 
+        let note_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+        let note_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("Details (optional). Markdown is fine.")
+        });
+
         Self {
             shared,
             tab: ActiveTab::Overview,
             expanded_targets: HashSet::new(),
+            expanded_disks: HashSet::new(),
+            note_form: None,
+            note_title_input,
+            note_body_input,
             root_input,
             target_name_input,
             target_value_input,
@@ -163,6 +188,357 @@ impl DiskMonitorView {
             }
         }
         cx.notify();
+    }
+
+    fn open_note_form(
+        &mut self,
+        subject: NoteSubject,
+        note: Option<Note>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, body) = note
+            .as_ref()
+            .map(|n| (n.title.clone(), n.body.clone()))
+            .unwrap_or_default();
+        self.note_title_input
+            .update(cx, |inp, cx| inp.set_value(title, window, cx));
+        self.note_body_input
+            .update(cx, |inp, cx| inp.set_value(body, window, cx));
+        self.note_form = Some(NoteForm {
+            subject,
+            kind: note.as_ref().map(|n| n.kind).unwrap_or(NoteKind::Decision),
+            pinned: note.as_ref().is_some_and(|n| n.pinned),
+            editing: note.map(|n| n.id),
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn save_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.note_form.as_ref() else {
+            return;
+        };
+        let title = self.note_title_input.read(cx).value().trim().to_string();
+        let body = self.note_body_input.read(cx).value().trim_end().to_string();
+        if title.is_empty() {
+            if let Some(form) = self.note_form.as_mut() {
+                form.error = Some("Enter a title.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let (subject, editing, kind, pinned) =
+            (form.subject.clone(), form.editing.clone(), form.kind, form.pinned);
+        self.mutate_config(cx, false, move |cfg| match editing {
+            Some(id) => {
+                if let Some(note) = cfg.note_mut(&id) {
+                    note.kind = kind;
+                    note.title = title;
+                    note.body = body;
+                    note.pinned = pinned;
+                    note.updated_at = chrono::Local::now();
+                }
+            }
+            None => {
+                cfg.add_note(subject, kind, title, body, "user".into(), pinned);
+            }
+        });
+        self.close_note_form(window, cx);
+    }
+
+    fn close_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_form = None;
+        self.note_title_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.note_body_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Notes on one disk or target, with edit/remove buttons and the add/edit form.
+    fn render_notes_panel(
+        &self,
+        subject: &NoteSubject,
+        config: &AppConfig,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let notes: Vec<Note> = config.notes_for(subject).into_iter().cloned().collect();
+        let key = match subject {
+            NoteSubject::Disk(m) => format!("disk-{m}"),
+            NoteSubject::Target(id) => format!("target-{id}"),
+        };
+        let form_here = self
+            .note_form
+            .as_ref()
+            .filter(|f| &f.subject == subject);
+        let editing_id = form_here.and_then(|f| f.editing.clone());
+
+        let mut panel = v_flex().pt(px(6.0)).gap(px(6.0)).child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_3))
+                        .child(match notes.len() {
+                            0 => "No notes".to_string(),
+                            1 => "1 note".to_string(),
+                            n => format!("{n} notes"),
+                        }),
+                )
+                .when(form_here.is_none(), |d| {
+                    let subject = subject.clone();
+                    d.child(
+                        Button::new(SharedString::from(format!("add-note-{key}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .label("Add note")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_note_form(subject.clone(), None, window, cx);
+                            })),
+                    )
+                }),
+        );
+
+        for note in notes {
+            if editing_id.as_deref() == Some(note.id.as_str()) {
+                continue;
+            }
+            panel = panel.child(self.render_note(&note, cx));
+        }
+        if let Some(form) = form_here {
+            panel = panel.child(self.render_note_form(form, &key, cx));
+        }
+        panel.into_any_element()
+    }
+
+    fn render_note(&self, note: &Note, cx: &mut Context<Self>) -> AnyElement {
+        let id = note.id.clone();
+        let edit_note = note.clone();
+        let mut byline = format!("{} · {}", note.kind.as_str(), note.updated_at.format("%Y-%m-%d %H:%M"));
+        if !note.author.is_empty() {
+            byline.push_str(" · ");
+            byline.push_str(&note.author);
+        }
+        v_flex()
+            .gap(px(2.0))
+            .pl(px(10.0))
+            .py(px(4.0))
+            .border_l_2()
+            .border_color(c(note_tint(note.kind)))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(c(TEXT))
+                            .child(if note.pinned {
+                                format!("{}  · pinned", note.title)
+                            } else {
+                                note.title.clone()
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("edit-note-{id}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Edit")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_note_form(
+                                    edit_note.subject.clone(),
+                                    Some(edit_note.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("rm-note-{id}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let id = id.clone();
+                                this.mutate_config(cx, false, move |cfg| {
+                                    cfg.remove_note(&id);
+                                });
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(c(note_tint(note.kind)))
+                    .child(byline),
+            )
+            .children(note.body.lines().map(|line| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(c(TEXT_2))
+                    .child(line.to_string())
+            }))
+            .into_any_element()
+    }
+
+    fn render_note_form(&self, form: &NoteForm, key: &str, cx: &mut Context<Self>) -> AnyElement {
+        let pinned = form.pinned;
+        v_flex()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .bg(c(BG_RAISED))
+            .child(
+                h_flex()
+                    .gap(px(4.0))
+                    .flex_wrap()
+                    .children(NoteKind::ALL.into_iter().map(|kind| {
+                        Button::new(SharedString::from(format!("kind-{key}-{}", kind.as_str())))
+                            .xsmall()
+                            .ghost()
+                            .selected(form.kind == kind)
+                            .label(kind.as_str())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(f) = this.note_form.as_mut() {
+                                    f.kind = kind;
+                                }
+                                cx.notify();
+                            }))
+                    }))
+                    .child(div().flex_1())
+                    .child(
+                        Switch::new(SharedString::from(format!("pin-{key}")))
+                            .xsmall()
+                            .checked(pinned)
+                            .label("Pinned")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(f) = this.note_form.as_mut() {
+                                    f.pinned = *checked;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.note_title_input).small())
+            .child(Textarea::new(&self.note_body_input).h(px(72.0)))
+            .when_some(form.error.clone(), |d, err| {
+                d.child(div().text_size(px(12.0)).text_color(c(ERROR_TEXT)).child(err))
+            })
+            .child(
+                h_flex()
+                    .gap(px(6.0))
+                    .justify_end()
+                    .child(
+                        Button::new(SharedString::from(format!("cancel-note-{key}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_note_form(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("save-note-{key}")))
+                            .xsmall()
+                            .primary()
+                            .label(if form.editing.is_some() { "Save" } else { "Add" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_note_form(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_disk_row(
+        &self,
+        disk: &DiskReport,
+        config: &AppConfig,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let subject = NoteSubject::disk(&disk.mount_point);
+        let note_count = config.notes_for(&subject).len();
+        let expanded = self.expanded_disks.contains(&disk.mount_point);
+        let mount = disk.mount_point.clone();
+        let reason = (!disk.watched)
+            .then(|| config.latest_decision(&subject).map(|n| n.title.clone()))
+            .flatten();
+
+        let mut row = v_flex()
+            .id(SharedString::from(format!("disk-row-{}", disk.mount_point)))
+            .border_b_1()
+            .border_color(c(RULE))
+            .when(expanded, |d| d.bg(row_sel()))
+            .child(
+                div()
+                    .id(SharedString::from(format!("disk-head-{}", disk.mount_point)))
+                    .cursor_pointer()
+                    .when(!expanded, |d| d.hover(|s| s.bg(hover())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_disks.remove(&mount) {
+                            this.expanded_disks.insert(mount.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(render_disk_summary(disk, note_count, reason)),
+            );
+
+        if expanded {
+            let mount_toggle = disk.mount_point.clone();
+            let settings = config.disk_settings(&disk.mount_point);
+            row = row.child(
+                v_flex()
+                    .px(px(16.0))
+                    .pl(px(38.0))
+                    .pb(px(12.0))
+                    .gap(px(6.0))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                Switch::new(SharedString::from(format!(
+                                    "watch-disk-{}",
+                                    disk.mount_point
+                                )))
+                                .small()
+                                .checked(settings.enabled)
+                                .label("Watch this disk")
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    let val = *checked;
+                                    let mount = mount_toggle.clone();
+                                    this.mutate_config(cx, true, move |cfg| {
+                                        cfg.disk_settings_mut(&mount).enabled = val;
+                                        cfg.prune_disk_settings();
+                                    });
+                                })),
+                            )
+                            .child(meta(format!(
+                                "Warning {}% · Critical {}%{}",
+                                settings.warn_percent.unwrap_or(config.disk_warn_percent),
+                                settings
+                                    .critical_percent
+                                    .unwrap_or(config.disk_critical_percent),
+                                if settings.warn_percent.is_some()
+                                    || settings.critical_percent.is_some()
+                                {
+                                    " (this disk)"
+                                } else {
+                                    ""
+                                }
+                            ))),
+                    )
+                    .child(self.render_notes_panel(&subject, config, cx)),
+            );
+        }
+        row.into_any_element()
     }
 
     fn add_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -386,7 +762,12 @@ impl DiskMonitorView {
             .child(tab(ActiveTab::Settings, settings, cx))
     }
 
-    fn render_overview(&self, snapshot: Option<&ScanSnapshot>, config: &AppConfig) -> AnyElement {
+    fn render_overview(
+        &self,
+        snapshot: Option<&ScanSnapshot>,
+        config: &AppConfig,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(snap) = snapshot else {
             return empty("Scanning disks", "The first scan runs at start. It takes a few seconds.");
         };
@@ -406,7 +787,12 @@ impl DiskMonitorView {
                     config.disk_warn_percent, config.disk_critical_percent
                 )),
             ))
-            .children(snap.disks.iter().map(render_disk_row))
+            .children(
+                snap.disks
+                    .iter()
+                    .map(|d| self.render_disk_row(d, config, cx))
+                    .collect::<Vec<_>>(),
+            )
             .when(snap.unreadable_count() > 0, |d| {
                 d.child(band_with(
                     "Access",
@@ -435,7 +821,12 @@ impl DiskMonitorView {
             .into_any_element()
     }
 
-    fn render_targets(&self, snapshot: Option<&ScanSnapshot>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_targets(
+        &self,
+        snapshot: Option<&ScanSnapshot>,
+        config: &AppConfig,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(snap) = snapshot else {
             return empty("Scanning targets", "Sizes show when the scan is complete.");
         };
@@ -445,7 +836,7 @@ impl DiskMonitorView {
                 "Watch targets",
                 meta("Select a row to see its largest folders."),
             ))
-            .children(snap.targets.iter().map(|target| {
+            .children(snap.targets.iter().map(|target| -> AnyElement {
                 let expanded = self.expanded_targets.contains(&target.id);
                 let target_id = target.id.clone();
                 let pct = if target.threshold_bytes > 0 {
@@ -453,7 +844,10 @@ impl DiskMonitorView {
                 } else {
                     0.0
                 };
-                let can_open = !target.top_hits.is_empty() || !target.unreadable.is_empty();
+                let subject = NoteSubject::target(&target.id);
+                let note_count = config.notes_for(&subject).len();
+                // Every row opens: notes can be added to any target.
+                let can_open = true;
                 let name_color = if target.enabled { TEXT } else { TEXT_DIM };
 
                 v_flex()
@@ -511,6 +905,7 @@ impl DiskMonitorView {
                             .when_some(state_words(target.severity), |d, (w, tint)| {
                                 d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
                             })
+                            .when(note_count > 0, |d| d.child(note_badge(note_count)))
                             .when(target.enabled && target.unreadable_count > 0, |d| {
                                 d.child(
                                     div()
@@ -577,10 +972,12 @@ impl DiskMonitorView {
                                         target.unreadable_count,
                                         &target.unreadable,
                                     ))
-                                }),
+                                })
+                                .child(self.render_notes_panel(&subject, config, cx)),
                         )
                     })
-            }))
+                    .into_any_element()
+            }).collect::<Vec<_>>())
             .into_any_element()
     }
 
@@ -1065,8 +1462,8 @@ impl Render for DiskMonitorView {
         ];
 
         let body = match self.tab {
-            ActiveTab::Overview => self.render_overview(snapshot.as_ref(), &config),
-            ActiveTab::Targets => self.render_targets(snapshot.as_ref(), cx),
+            ActiveTab::Overview => self.render_overview(snapshot.as_ref(), &config, cx),
+            ActiveTab::Targets => self.render_targets(snapshot.as_ref(), &config, cx),
             ActiveTab::Alerts => self.render_alerts(alert_count, cx),
             ActiveTab::Settings => self.render_settings(&config, cx),
         };
@@ -1303,7 +1700,30 @@ fn empty(title: &'static str, detail: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-fn render_disk_row(disk: &DiskReport) -> impl IntoElement {
+fn note_tint(kind: NoteKind) -> u32 {
+    match kind {
+        NoteKind::Decision => WORKING,
+        NoteKind::Procedure => OK,
+        NoteKind::Warning => WAITING,
+        NoteKind::History => TEXT_3,
+        NoteKind::Info => TEXT_DIM,
+    }
+}
+
+fn note_badge(count: usize) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(12.0))
+        .text_color(c(TEXT_3))
+        .child(if count == 1 {
+            "1 note".to_string()
+        } else {
+            format!("{count} notes")
+        })
+}
+
+/// The always-visible part of a disk row; `reason` explains a disk whose watch is off.
+fn render_disk_summary(disk: &DiskReport, note_count: usize, reason: Option<String>) -> Div {
     let detail = if disk.name.is_empty() {
         disk.file_system.clone()
     } else {
@@ -1314,8 +1734,6 @@ fn render_disk_row(disk: &DiskReport) -> impl IntoElement {
         .gap(px(8.0))
         .px(px(16.0))
         .py(px(12.0))
-        .border_b_1()
-        .border_color(c(RULE))
         .child(
             h_flex()
                 .items_center()
@@ -1341,6 +1759,10 @@ fn render_disk_row(disk: &DiskReport) -> impl IntoElement {
                 .when_some(state_words(disk.severity), |d, (w, tint)| {
                     d.child(div().text_size(px(12.0)).text_color(c(tint)).child(w))
                 })
+                .when(!disk.watched, |d| {
+                    d.child(div().text_size(px(12.0)).text_color(c(TEXT_DIM)).child("Not watched"))
+                })
+                .when(note_count > 0, |d| d.child(note_badge(note_count)))
                 .child(
                     div()
                         .flex_none()
@@ -1365,6 +1787,15 @@ fn render_disk_row(disk: &DiskReport) -> impl IntoElement {
                 ),
         )
         .child(div().pl(px(18.0)).child(bar(disk.used_percent as f32 / 100.0, disk.severity)))
+        .when_some(reason, |d, reason| {
+            d.child(
+                div()
+                    .pl(px(18.0))
+                    .text_size(px(12.0))
+                    .text_color(c(TEXT_3))
+                    .child(format!("Watch off: {reason}")),
+            )
+        })
 }
 
 fn matches(n: usize) -> String {

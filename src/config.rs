@@ -1,3 +1,4 @@
+use chrono::{DateTime, Local};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -69,6 +70,233 @@ pub struct AppConfig {
     pub project_roots: Vec<String>,
     /// Monitored developer caches and build artifact targets.
     pub targets: Vec<WatchTarget>,
+    /// Per-disk overrides, keyed by mount point. Disks without an entry use the globals.
+    #[serde(default)]
+    pub disks: Vec<DiskSettings>,
+    /// Structured notes on disks and targets: decisions, procedures, warnings, history.
+    #[serde(default)]
+    pub notes: Vec<Note>,
+}
+
+/// Settings for one disk, identified by its mount point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskSettings {
+    pub mount_point: String,
+    /// When false the disk is still listed but never alerts.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Overrides `disk_warn_percent` for this disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_percent: Option<u8>,
+    /// Overrides `disk_critical_percent` for this disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_percent: Option<u8>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// What a note records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    /// Why something is configured the way it is (a target off, a disk not watched).
+    Decision,
+    /// How to handle this disk or target, e.g. what is safe to delete.
+    Procedure,
+    /// Something to be careful about.
+    Warning,
+    /// What was done, e.g. a cleanup and how much it reclaimed.
+    History,
+    Info,
+}
+
+impl NoteKind {
+    pub const ALL: [NoteKind; 5] = [
+        NoteKind::Decision,
+        NoteKind::Procedure,
+        NoteKind::Warning,
+        NoteKind::History,
+        NoteKind::Info,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoteKind::Decision => "decision",
+            NoteKind::Procedure => "procedure",
+            NoteKind::Warning => "warning",
+            NoteKind::History => "history",
+            NoteKind::Info => "info",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str().eq_ignore_ascii_case(raw.trim()))
+    }
+}
+
+/// What a note is attached to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteSubject {
+    /// A disk, by mount point.
+    Disk(String),
+    /// A watch target, by target id.
+    Target(String),
+}
+
+impl NoteSubject {
+    /// Normalize a mount point so `/Volumes/x/` and `/Volumes/x` match.
+    pub fn disk(mount_point: &str) -> Self {
+        NoteSubject::Disk(normalize_mount(mount_point))
+    }
+
+    pub fn target(id: &str) -> Self {
+        NoteSubject::Target(id.trim().to_string())
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            NoteSubject::Disk(m) => format!("disk {m}"),
+            NoteSubject::Target(id) => format!("target {id}"),
+        }
+    }
+}
+
+/// Trim whitespace and trailing slashes (but keep `/`).
+pub fn normalize_mount(mount_point: &str) -> String {
+    let trimmed = mount_point.trim();
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() && trimmed.starts_with('/') {
+        "/".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// A structured note attached to one disk or one watch target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: String,
+    #[serde(flatten)]
+    pub subject: NoteSubject,
+    pub kind: NoteKind,
+    pub title: String,
+    /// Free text; Markdown is fine.
+    #[serde(default)]
+    pub body: String,
+    /// Who wrote it, e.g. `user` or `agent:sc-disk-cleanup`.
+    #[serde(default)]
+    pub author: String,
+    pub created_at: DateTime<Local>,
+    pub updated_at: DateTime<Local>,
+    /// Pinned notes are listed first.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+impl AppConfig {
+    /// Effective settings for a disk: its override entry, or the globals.
+    pub fn disk_settings(&self, mount_point: &str) -> DiskSettings {
+        let key = normalize_mount(mount_point);
+        self.disks
+            .iter()
+            .find(|d| normalize_mount(&d.mount_point) == key)
+            .cloned()
+            .unwrap_or(DiskSettings {
+                mount_point: key,
+                enabled: true,
+                warn_percent: None,
+                critical_percent: None,
+            })
+    }
+
+    /// Mutable override entry for a disk, created if missing.
+    pub fn disk_settings_mut(&mut self, mount_point: &str) -> &mut DiskSettings {
+        let key = normalize_mount(mount_point);
+        if let Some(i) = self
+            .disks
+            .iter()
+            .position(|d| normalize_mount(&d.mount_point) == key)
+        {
+            return &mut self.disks[i];
+        }
+        self.disks.push(DiskSettings {
+            mount_point: key,
+            enabled: true,
+            warn_percent: None,
+            critical_percent: None,
+        });
+        self.disks.last_mut().unwrap()
+    }
+
+    /// Drop override entries that no longer change anything.
+    pub fn prune_disk_settings(&mut self) {
+        self.disks
+            .retain(|d| !d.enabled || d.warn_percent.is_some() || d.critical_percent.is_some());
+    }
+
+    /// Notes on one subject: pinned first, then newest first.
+    pub fn notes_for(&self, subject: &NoteSubject) -> Vec<&Note> {
+        let mut notes: Vec<&Note> = self.notes.iter().filter(|n| &n.subject == subject).collect();
+        notes.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        notes
+    }
+
+    /// The newest `decision` note on a subject, e.g. why a disk is not watched.
+    pub fn latest_decision(&self, subject: &NoteSubject) -> Option<&Note> {
+        self.notes
+            .iter()
+            .filter(|n| &n.subject == subject && n.kind == NoteKind::Decision)
+            .max_by_key(|n| n.updated_at)
+    }
+
+    /// Add a note and return its id.
+    pub fn add_note(
+        &mut self,
+        subject: NoteSubject,
+        kind: NoteKind,
+        title: String,
+        body: String,
+        author: String,
+        pinned: bool,
+    ) -> String {
+        let now = Local::now();
+        let mut id = format!("n{:x}", now.timestamp_micros());
+        while self.notes.iter().any(|n| n.id == id) {
+            id.push('x');
+        }
+        self.notes.push(Note {
+            id: id.clone(),
+            subject,
+            kind,
+            title,
+            body,
+            author,
+            created_at: now,
+            updated_at: now,
+            pinned,
+        });
+        id
+    }
+
+    pub fn note_mut(&mut self, id: &str) -> Option<&mut Note> {
+        self.notes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Remove a note; returns true if it existed.
+    pub fn remove_note(&mut self, id: &str) -> bool {
+        let before = self.notes.len();
+        self.notes.retain(|n| n.id != id);
+        self.notes.len() != before
+    }
 }
 
 impl Default for AppConfig {
@@ -85,6 +313,8 @@ impl Default for AppConfig {
             project_scan_max_depth: 5,
             project_roots: Vec::new(),
             targets: Vec::new(),
+            disks: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -497,6 +727,90 @@ mod tests {
         let loaded = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
         assert!(!loaded.targets.is_empty());
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn notes_and_disk_settings_roundtrip_toml() {
+        let mut cfg = AppConfig::with_presets(false);
+        cfg.disk_settings_mut("/Volumes/Backup/").enabled = false;
+        cfg.disk_settings_mut("/").warn_percent = Some(85);
+        let disk_note = cfg.add_note(
+            NoteSubject::disk("/Volumes/Backup/"),
+            NoteKind::Decision,
+            "Backup disk: watch off".into(),
+            "Time Machine fills it **on purpose**.\nDo not clean it.".into(),
+            "agent:sc-disk-cleanup".into(),
+            true,
+        );
+        cfg.add_note(
+            NoteSubject::target("rust-target"),
+            NoteKind::Procedure,
+            "Safe to delete".into(),
+            String::new(),
+            "user".into(),
+            false,
+        );
+
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.notes, cfg.notes);
+        assert_eq!(decoded.disks, cfg.disks);
+        assert!(encoded.contains("disk = \"/Volumes/Backup\""), "{encoded}");
+
+        assert!(!decoded.disk_settings("/Volumes/Backup").enabled);
+        assert_eq!(decoded.disk_settings("/").warn_percent, Some(85));
+        assert!(decoded.disk_settings("/Volumes/Other").enabled);
+        assert_eq!(
+            decoded
+                .latest_decision(&NoteSubject::disk("/Volumes/Backup"))
+                .map(|n| n.id.clone()),
+            Some(disk_note.clone())
+        );
+        assert_eq!(decoded.notes_for(&NoteSubject::target("rust-target")).len(), 1);
+    }
+
+    #[test]
+    fn configs_without_notes_or_disks_still_load() {
+        let old = r#"
+disk_warn_percent = 80
+disk_critical_percent = 90
+scan_interval_minutes = 30
+alert_cooldown_minutes = 60
+desktop_notifications = true
+run_in_background = true
+project_scan_max_depth = 4
+project_roots = []
+targets = []
+"#;
+        let cfg: AppConfig = toml::from_str(old).expect("old config parses");
+        assert!(cfg.notes.is_empty());
+        assert!(cfg.disks.is_empty());
+    }
+
+    #[test]
+    fn note_edit_remove_and_prune() {
+        let mut cfg = AppConfig::default();
+        let id = cfg.add_note(
+            NoteSubject::target("x"),
+            NoteKind::Info,
+            "t".into(),
+            String::new(),
+            String::new(),
+            false,
+        );
+        cfg.note_mut(&id).unwrap().title = "changed".into();
+        assert_eq!(cfg.notes[0].title, "changed");
+        assert!(cfg.remove_note(&id));
+        assert!(!cfg.remove_note(&id));
+
+        cfg.disk_settings_mut("/a").warn_percent = Some(70);
+        cfg.disk_settings_mut("/b");
+        cfg.prune_disk_settings();
+        assert_eq!(cfg.disks.len(), 1);
+        assert_eq!(normalize_mount("/"), "/");
+        assert_eq!(normalize_mount(" /Volumes/x/ "), "/Volumes/x");
+        assert_eq!(NoteKind::parse("Decision"), Some(NoteKind::Decision));
+        assert_eq!(NoteKind::parse("nope"), None);
     }
 
     #[test]

@@ -29,6 +29,18 @@ pub struct DiskReport {
     pub used_bytes: u64,
     pub used_percent: f64,
     pub severity: Severity,
+    /// False when the disk's watch is turned off in its settings: it never alerts.
+    #[serde(default = "default_true")]
+    pub watched: bool,
+    /// Effective thresholds for this disk (its override, or the globals).
+    #[serde(default)]
+    pub warn_percent: Option<u8>,
+    #[serde(default)]
+    pub critical_percent: Option<u8>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,9 +357,16 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
         let used = total.saturating_sub(available);
         let used_percent = (used as f64 / total as f64) * 100.0;
 
-        let severity = if used_percent >= config.disk_critical_percent as f64 {
+        let settings = config.disk_settings(&mount);
+        let warn = settings.warn_percent.unwrap_or(config.disk_warn_percent);
+        let critical = settings
+            .critical_percent
+            .unwrap_or(config.disk_critical_percent);
+        let severity = if !settings.enabled {
+            Severity::Ok
+        } else if used_percent >= critical as f64 {
             Severity::Critical
-        } else if used_percent >= config.disk_warn_percent as f64 {
+        } else if used_percent >= warn as f64 {
             Severity::Warning
         } else {
             Severity::Ok
@@ -362,6 +381,9 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
             used_bytes: used,
             used_percent,
             severity,
+            watched: settings.enabled,
+            warn_percent: Some(warn),
+            critical_percent: Some(critical),
         });
     }
 

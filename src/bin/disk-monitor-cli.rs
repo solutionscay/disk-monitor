@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local};
 use disk_monitor::config::{
-    AppConfig, WatchKind, WatchTarget, config_path, default_watch_targets,
-    detect_default_project_roots,
+    AppConfig, Note, NoteKind, NoteSubject, WatchKind, WatchTarget, config_path,
+    default_watch_targets, detect_default_project_roots, normalize_mount,
 };
 use disk_monitor::scanner::{
     ScanIssue, ScanIssueKind, ScanOptions, ScanSnapshot, Severity, display_path, format_bytes,
@@ -76,6 +76,11 @@ struct CliDisk {
     available_human: String,
     used_percent: f64,
     severity: Severity,
+    /// False when this disk's watch is off; it never alerts.
+    watched: bool,
+    warn_percent: Option<u8>,
+    critical_percent: Option<u8>,
+    notes: Vec<Note>,
 }
 
 #[derive(Serialize)]
@@ -94,6 +99,7 @@ struct CliTarget {
     hits: Vec<CliHit>,
     unreadable_count: usize,
     unreadable: Vec<CliIssue>,
+    notes: Vec<Note>,
 }
 
 #[derive(Serialize)]
@@ -190,6 +196,8 @@ fn main() {
                     "disk_critical_percent": config.disk_critical_percent,
                     "project_roots": config.project_roots,
                     "targets": config.targets,
+                    "disks": config.disks,
+                    "notes": config.notes,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
@@ -223,6 +231,7 @@ fn main() {
             let rest = &args[1..];
             handle_config_cmd(rest, json);
         }
+        "notes" => handle_notes_cmd(&args[1..], json),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_help();
@@ -407,6 +416,7 @@ fn handle_config_cmd(args: &[String], json: bool) {
         }
         "root" => handle_root_cmd(&args[1..], json),
         "target" => handle_target_cmd(&args[1..], json),
+        "disk" => handle_disk_cmd(&args[1..], json),
         other => {
             eprintln!("Unknown config subcommand: {other}");
             print_config_help();
@@ -768,6 +778,10 @@ fn emit_snapshot(
             available_human: format_bytes(d.available_bytes),
             used_percent: (d.used_percent * 10.0).round() / 10.0,
             severity: d.severity,
+            watched: d.watched,
+            warn_percent: d.warn_percent,
+            critical_percent: d.critical_percent,
+            notes: owned_notes(config, &NoteSubject::disk(&d.mount_point)),
         })
         .collect();
 
@@ -804,6 +818,7 @@ fn emit_snapshot(
                 .collect(),
             unreadable_count: t.unreadable_count,
             unreadable: t.unreadable.iter().map(CliIssue::from).collect(),
+            notes: owned_notes(config, &NoteSubject::target(&t.id)),
         })
         .collect();
 
@@ -860,15 +875,21 @@ fn print_human_report(report: &CliReport) {
     println!("\nMOUNTED DISKS");
     for d in &report.disks {
         println!(
-            "  [{:<8}] {:<24} {:>5.1}%  {:>9} used / {:>9} total ({:>9} free)  {}",
-            sev_str(d.severity),
+            "  [{:<8}] {:<24} {:>5.1}%  {:>9} used / {:>9} total ({:>9} free)  {}{}",
+            if d.watched { sev_str(d.severity) } else { "OFF" },
             d.mount_point,
             d.used_percent,
             d.used_human,
             d.total_human,
             d.available_human,
-            d.file_system
+            d.file_system,
+            note_suffix(&d.notes)
         );
+        if !d.watched
+            && let Some(reason) = d.notes.iter().find(|n| n.kind == NoteKind::Decision)
+        {
+            println!("      watch off: {}", reason.title);
+        }
     }
 
     println!("\nWATCH TARGETS (read-only)");
@@ -880,13 +901,14 @@ fn print_human_report(report: &CliReport) {
             continue;
         }
         println!(
-            "  [{:<8}] {:<24} {:>9}  (limit {:>4.1} GB, {} match{})",
+            "  [{:<8}] {:<24} {:>9}  (limit {:>4.1} GB, {} match{}){}",
             sev_str(t.severity),
             t.name,
             t.total_human,
             t.threshold_gb,
             t.match_count,
-            if t.match_count == 1 { "" } else { "es" }
+            if t.match_count == 1 { "" } else { "es" },
+            note_suffix(&t.notes)
         );
         for h in t.hits.iter().take(5) {
             let age = h
@@ -919,6 +941,338 @@ fn print_human_report(report: &CliReport) {
     }
 }
 
+fn owned_notes(config: &AppConfig, subject: &NoteSubject) -> Vec<Note> {
+    config.notes_for(subject).into_iter().cloned().collect()
+}
+
+fn note_suffix(notes: &[Note]) -> String {
+    match notes.len() {
+        0 => String::new(),
+        1 => "  [1 note]".to_string(),
+        n => format!("  [{n} notes]"),
+    }
+}
+
+/// `notes list|add|edit|rm`: structured notes on disks and watch targets.
+fn handle_notes_cmd(args: &[String], json: bool) {
+    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        print_notes_help();
+        return;
+    }
+    let action = args.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "list" | "ls" => {
+            let cfg = AppConfig::load();
+            let subject = parse_subject(args, &cfg, false);
+            let mut notes: Vec<&Note> = match &subject {
+                Some(s) => cfg.notes_for(s),
+                None => cfg.notes.iter().collect(),
+            };
+            if let Some(kind) = parse_string_flag(args, "--kind") {
+                let kind = parse_kind(&kind);
+                notes.retain(|n| n.kind == kind);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&notes).unwrap());
+            } else if notes.is_empty() {
+                println!("(no notes)");
+            } else {
+                for n in notes {
+                    print_note(n);
+                }
+            }
+        }
+        "add" => {
+            let mut cfg = AppConfig::load();
+            let subject = parse_subject(args, &cfg, true)
+                .unwrap_or_else(|| die("notes add needs --disk <mount> or --target <id>"));
+            let kind = parse_kind(
+                &parse_string_flag(args, "--kind")
+                    .unwrap_or_else(|| die("notes add needs --kind (decision, procedure, warning, history, info)")),
+            );
+            let title = parse_string_flag(args, "--title")
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| die("notes add needs --title <text>"));
+            let body = read_body(args).unwrap_or_default();
+            let author = parse_string_flag(args, "--author").unwrap_or_else(|| "cli".into());
+            let pinned = has_flag(args, "--pinned");
+            let id = cfg.add_note(subject, kind, title, body, author, pinned);
+            save_or_die(&cfg);
+            emit_note_result("note_added", cfg.notes.iter().find(|n| n.id == id), json);
+        }
+        "edit" => {
+            let id = positional_arg(args, 1)
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli notes edit <id> [--title ...]"));
+            let mut cfg = AppConfig::load();
+            let kind = parse_string_flag(args, "--kind").map(|k| parse_kind(&k));
+            let title = parse_string_flag(args, "--title");
+            let body = read_body(args);
+            let author = parse_string_flag(args, "--author");
+            let pinned = parse_bool_flag(args, "--pinned");
+            if kind.is_none() && title.is_none() && body.is_none() && author.is_none() && pinned.is_none() {
+                die("notes edit: nothing to change (use --kind, --title, --body, --body-file, --author, --pinned)");
+            }
+            let note = cfg
+                .note_mut(&id)
+                .unwrap_or_else(|| die(&format!("Note not found: {id}")));
+            if let Some(k) = kind {
+                note.kind = k;
+            }
+            if let Some(t) = title {
+                note.title = t;
+            }
+            if let Some(b) = body {
+                note.body = b;
+            }
+            if let Some(a) = author {
+                note.author = a;
+            }
+            if let Some(p) = pinned {
+                note.pinned = p;
+            }
+            note.updated_at = Local::now();
+            save_or_die(&cfg);
+            emit_note_result("note_updated", cfg.notes.iter().find(|n| n.id == id), json);
+        }
+        "rm" | "remove" => {
+            let id = positional_arg(args, 1)
+                .unwrap_or_else(|| die("Usage: disk-monitor-cli notes rm <id>"));
+            let mut cfg = AppConfig::load();
+            if !cfg.remove_note(&id) {
+                die(&format!("Note not found: {id}"));
+            }
+            save_or_die(&cfg);
+            if json {
+                println!("{}", serde_json::json!({ "action": "note_removed", "id": id }));
+            } else {
+                println!("Removed note {id}");
+            }
+        }
+        other => die(&format!(
+            "Unknown `notes` subcommand: {other} (expected list, add, edit, rm)"
+        )),
+    }
+}
+
+/// `--disk <mount>` or `--target <id>`. With `require_known`, the target must exist.
+fn parse_subject(args: &[String], cfg: &AppConfig, require_known: bool) -> Option<NoteSubject> {
+    let disk = parse_string_flag(args, "--disk");
+    let target = parse_string_flag(args, "--target");
+    match (disk, target) {
+        (Some(_), Some(_)) => die("Use either --disk or --target, not both"),
+        (Some(d), None) => Some(NoteSubject::disk(&d)),
+        (None, Some(t)) => {
+            if require_known && !cfg.targets.iter().any(|x| x.id == t) {
+                die(&format!(
+                    "Target not found: {t} (see `disk-monitor-cli config target list`)"
+                ));
+            }
+            Some(NoteSubject::target(&t))
+        }
+        (None, None) => None,
+    }
+}
+
+fn parse_kind(raw: &str) -> NoteKind {
+    NoteKind::parse(raw).unwrap_or_else(|| {
+        die(&format!(
+            "Unknown note kind: {raw} (expected decision, procedure, warning, history, info)"
+        ))
+    })
+}
+
+/// `--body <text>`, or `--body-file <path>` (`-` reads stdin).
+fn read_body(args: &[String]) -> Option<String> {
+    if let Some(path) = parse_string_flag(args, "--body-file") {
+        let text = if path == "-" {
+            let mut buf = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                .unwrap_or_else(|e| die(&format!("read stdin: {e}")));
+            buf
+        } else {
+            fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("read {path}: {e}")))
+        };
+        return Some(text.trim_end().to_string());
+    }
+    parse_string_flag(args, "--body")
+}
+
+fn print_note(n: &Note) {
+    println!(
+        "{}  [{}] {}{}  ({}, {}{})",
+        n.id,
+        n.kind.as_str(),
+        n.title,
+        if n.pinned { "  [pinned]" } else { "" },
+        n.subject.label(),
+        n.updated_at.format("%Y-%m-%d %H:%M"),
+        if n.author.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", n.author)
+        }
+    );
+    for line in n.body.lines() {
+        println!("    {line}");
+    }
+}
+
+fn emit_note_result(action: &str, note: Option<&Note>, json: bool) {
+    let note = note.unwrap_or_else(|| die("note missing after save"));
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "action": action, "note": note }))
+                .unwrap()
+        );
+    } else {
+        println!("Saved ({action}) -> {}", display_path(&config_path()));
+        print_note(note);
+    }
+}
+
+/// `config disk list` / `config disk <mount> [--enable|--disable] [--warn N] [--critical N]`.
+fn handle_disk_cmd(args: &[String], json: bool) {
+    let first = args.first().map(String::as_str).unwrap_or("list");
+    if first == "list" {
+        let cfg = AppConfig::load();
+        let disks = disk_monitor::scanner::scan_disks(&cfg);
+        if json {
+            let rows: Vec<_> = disks
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "mount_point": d.mount_point,
+                        "watched": d.watched,
+                        "warn_percent": d.warn_percent,
+                        "critical_percent": d.critical_percent,
+                        "used_percent": (d.used_percent * 10.0).round() / 10.0,
+                        "notes": owned_notes(&cfg, &NoteSubject::disk(&d.mount_point)),
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({ "disks": rows, "overrides": cfg.disks });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        } else {
+            for d in &disks {
+                println!(
+                    "{:<28} {}  warn {}% / critical {}%  ({:.1}% used){}",
+                    d.mount_point,
+                    if d.watched { "watched" } else { "OFF    " },
+                    d.warn_percent.unwrap_or(cfg.disk_warn_percent),
+                    d.critical_percent.unwrap_or(cfg.disk_critical_percent),
+                    d.used_percent,
+                    note_suffix(&owned_notes(&cfg, &NoteSubject::disk(&d.mount_point)))
+                );
+            }
+        }
+        return;
+    }
+
+    let mount = normalize_mount(first);
+    let enable = has_flag(args, "--enable");
+    let disable = has_flag(args, "--disable");
+    let clear = has_flag(args, "--clear-thresholds");
+    let warn = parse_u8_pct(args, "--warn");
+    let critical = parse_u8_pct(args, "--critical");
+    if enable && disable {
+        die("Use either --enable or --disable");
+    }
+    if !(enable || disable || clear || warn.is_some() || critical.is_some()) {
+        die("Usage: disk-monitor-cli config disk <mount> [--enable|--disable] [--warn <pct>] [--critical <pct>] [--clear-thresholds]");
+    }
+    let mut cfg = AppConfig::load();
+    let (global_warn, global_critical) = (cfg.disk_warn_percent, cfg.disk_critical_percent);
+    {
+        let s = cfg.disk_settings_mut(&mount);
+        if enable {
+            s.enabled = true;
+        }
+        if disable {
+            s.enabled = false;
+        }
+        if clear {
+            s.warn_percent = None;
+            s.critical_percent = None;
+        }
+        if warn.is_some() {
+            s.warn_percent = warn;
+        }
+        if critical.is_some() {
+            s.critical_percent = critical;
+        }
+        let w = s.warn_percent.unwrap_or(global_warn);
+        let c = s.critical_percent.unwrap_or(global_critical);
+        if w >= c {
+            die(&format!("Warning ({w}%) must be below critical ({c}%) for {mount}"));
+        }
+    }
+    cfg.prune_disk_settings();
+    save_or_die(&cfg);
+    let settings = cfg.disk_settings(&mount);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "action": "disk_updated",
+                "disk": settings,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "Saved (disk_updated) -> {}: {} warn {} critical {}",
+            mount,
+            if settings.enabled { "watched" } else { "watch OFF" },
+            settings
+                .warn_percent
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "default".into()),
+            settings
+                .critical_percent
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "default".into()),
+        );
+        if !settings.enabled
+            && cfg.latest_decision(&NoteSubject::disk(&mount)).is_none()
+        {
+            println!(
+                "Tip: record why with `disk-monitor-cli notes add --disk {mount} --kind decision --title \"...\"`"
+            );
+        }
+    }
+}
+
+fn parse_u8_pct(args: &[String], flag: &str) -> Option<u8> {
+    parse_string_flag(args, flag).map(|v| match v.parse::<u8>() {
+        Ok(n) if (1..=99).contains(&n) => n,
+        _ => die(&format!("{flag} must be a percentage from 1 to 99")),
+    })
+}
+
+fn print_notes_help() {
+    println!(
+        "disk-monitor-cli notes — structured notes on disks and watch targets
+
+Notes record decisions (why a disk watch is off, why a target is disabled),
+procedures (how to clean a target safely), warnings, and history (what was
+done). They are stored in config.toml, shown in the app, and included in
+`scan --json`, `latest --json` and `targets --json`.
+
+USAGE:
+  disk-monitor-cli notes list [--disk <mount> | --target <id>] [--kind <kind>] [--json]
+  disk-monitor-cli notes add (--disk <mount> | --target <id>) --kind <kind> --title <text>
+                             [--body <text> | --body-file <path|->] [--author <who>] [--pinned] [--json]
+  disk-monitor-cli notes edit <id> [--kind <kind>] [--title <text>] [--body <text> | --body-file <path|->]
+                              [--author <who>] [--pinned <true|false>] [--json]
+  disk-monitor-cli notes rm <id> [--json]
+
+KINDS: decision, procedure, warning, history, info
+AUTHOR: e.g. user, agent:sc-disk-cleanup (default: cli)"
+    );
+}
+
 fn sev_str(sev: Severity) -> &'static str {
     match sev {
         Severity::Ok => "OK",
@@ -939,6 +1293,7 @@ COMMANDS:
   latest    Print the latest cached scan from the background app (falls back to scan)
   targets   Print configured watch targets, thresholds, and project roots
   config    Inspect and manage all disk-monitor settings (`config --help` for details)
+  notes     Structured notes on disks and targets (`notes --help` for details)
 
 OPTIONS:
   -j, --json         Emit structured JSON for agents and scripts
@@ -989,6 +1344,12 @@ SUBCOMMANDS:
   target disable <id> [--json]
   target threshold <id> <gb> [--json]
   target remove <id> [--json]
+
+  disk list [--json]
+  disk <mount> [--enable | --disable] [--warn <pct>] [--critical <pct>]
+               [--clear-thresholds] [--json]
+      Per-disk watch settings. A disabled disk is listed but never alerts;
+      record why with `disk-monitor-cli notes add --disk <mount> --kind decision`.
 
   reset [--json]
       Remove config.toml and return to an unconfigured state."
