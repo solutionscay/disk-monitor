@@ -63,7 +63,7 @@ OPTIONS:
   --demo             Show made-up data; scan nothing, read and write no files
   --tab <tab>        Start on overview, targets, alerts or settings
   --expand <ids>     Open rows at start: target ids and disk:<mount>, comma-separated
-  --compose <id>     Open the add-note form on a target id or disk:<mount>
+  --compose <id>     Open the note dialog to add a note to a target id or disk:<mount>
   --size <WxH>       Window size in pixels (default 780x660)"
         );
         return;

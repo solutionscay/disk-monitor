@@ -11,11 +11,11 @@ It runs on Linux and macOS. A command-line tool, `disk-monitor-cli`, uses the sa
 <table>
   <tr>
     <td><img src="docs/screenshots/targets-notes.png" alt="Targets with notes from a user and an agent"></td>
-    <td><img src="docs/screenshots/disk-notes.png" alt="A disk with its watch off and the reason, and the add-note form"></td>
+    <td><img src="docs/screenshots/disk-notes.png" alt="The note dialog, adding a note to a disk, over the disk list"></td>
   </tr>
   <tr>
     <td align="center">Targets, with notes about how to clean them</td>
-    <td align="center">Per-disk watch settings, and the reason a disk is not watched</td>
+    <td align="center">The note dialog, and per-disk watch settings</td>
   </tr>
 </table>
 
