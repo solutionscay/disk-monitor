@@ -2,6 +2,8 @@
 
 `disk-monitor-cli` uses the same configuration and the same read-only scanner as the app. It gives a table for people and JSON for scripts and agents. Run `disk-monitor-cli --help`, `config --help` or `notes --help` for all options.
 
+To build the CLI only, without the desktop libraries of the app, run `cargo build --release --no-default-features --bin disk-monitor-cli`.
+
 ## Scan
 
 ```bash

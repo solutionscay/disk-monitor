@@ -5,8 +5,33 @@ edition = "2024"
 description = "Lightweight background GPUI disk and developer artifact monitor with threshold alerts"
 license = "MIT"
 
+# The window app needs the desktop dependencies (gui, on by default). The CLI does not:
+#   cargo build --release --no-default-features --bin disk-monitor-cli
+[features]
+default = ["gui"]
+gui = [
+    "dep:gpui-kit",
+    "dep:notify-rust",
+    "dep:image",
+    "dep:ksni",
+    "dep:objc2",
+    "dep:block2",
+    "dep:objc2-foundation",
+    "dep:objc2-app-kit",
+    "dep:objc2-user-notifications",
+]
+
+[[bin]]
+name = "disk-monitor"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "disk-monitor-cli"
+path = "src/bin/disk-monitor-cli.rs"
+
 [dependencies]
-gpui-kit = "1"
+gpui-kit = { version = "1", optional = true }
 sysinfo = { version = "0.33", default-features = false, features = ["disk"] }
 walkdir = "2.5"
 serde = { version = "1.0", features = ["derive"] }
@@ -14,18 +39,18 @@ serde_json = "1.0"
 toml = "0.8"
 directories = "6.0"
 chrono = { version = "0.4", features = ["serde"] }
-notify-rust = "4.11"
-image = { version = "0.25", default-features = false, features = ["png"] }
+notify-rust = { version = "4.11", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-ksni = { version = "0.3", features = ["blocking"] }
+ksni = { version = "0.3", features = ["blocking"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSObject", "NSString"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView"] }
-objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+objc2 = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSObject", "NSString"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView"], optional = true }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"], optional = true }
 
 # Distributed builds (cargo install, install-macos.sh) drop the symbol tables. Build
 # `--profile release-unstripped` for a copy with symbols, to read crash backtraces.
