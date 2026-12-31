@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
-use sysinfo::Disks;
+use sysinfo::{DiskRefreshKind, Disks};
 use walkdir::WalkDir;
 
 pub const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -387,7 +387,8 @@ fn is_macos_system_volume(mount_point: &str) -> bool {
 }
 
 pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
-    let disks = Disks::new_with_refreshed_list();
+    // Space only: the scan uses no disk kind and no I/O counters (/proc/diskstats).
+    let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage());
     let mut seen_mounts = HashSet::new();
     let mut reports = Vec::new();
 
