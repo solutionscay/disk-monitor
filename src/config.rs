@@ -574,6 +574,88 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
     ]
 }
 
+/// What a settings change needs, so a change that does not alter what is measured does not
+/// cause a new scan. Notes and app settings (notifications, cooldown, background) need only
+/// a redraw, which always happens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangeEffect {
+    /// New measurements: project roots, scan depth, target paths or patterns, or a target
+    /// that is new or newly enabled.
+    pub scan: bool,
+    /// Same measurements, new classification: disk thresholds and watches, target
+    /// thresholds, names, disabled or removed targets.
+    pub reclassify: bool,
+    /// The scan interval changed.
+    pub reschedule: bool,
+}
+
+impl ChangeEffect {
+    pub fn between(old: &AppConfig, new: &AppConfig) -> Self {
+        let scan = old.project_roots != new.project_roots
+            || old.project_scan_max_depth != new.project_scan_max_depth
+            || new.targets.iter().filter(|t| t.enabled).any(|t| {
+                !old.targets
+                    .iter()
+                    .any(|o| o.id == t.id && o.enabled && o.kind == t.kind)
+            });
+        let reclassify = !scan
+            && (old.disk_warn_percent != new.disk_warn_percent
+                || old.disk_critical_percent != new.disk_critical_percent
+                || old.disks != new.disks
+                || old.targets != new.targets);
+        Self {
+            scan,
+            reclassify,
+            reschedule: old.scan_interval_minutes != new.scan_interval_minutes,
+        }
+    }
+}
+
+/// The result of [`update_config_at`]: the config as saved, the fingerprint of the saved
+/// file, and the value the edit returned.
+#[derive(Debug)]
+pub struct ConfigUpdate<T> {
+    pub config: AppConfig,
+    pub fingerprint: Option<ConfigFingerprint>,
+    pub value: T,
+}
+
+/// Why [`update_config_at`] saved nothing.
+#[derive(Debug)]
+pub enum ConfigUpdateError {
+    /// `config.toml` exists but cannot be read or parsed. Nothing was changed.
+    Load(String),
+    /// The edit was applied, but the save failed. `config` holds the edited settings.
+    Save { config: AppConfig, error: String },
+}
+
+/// Change the config file in one step, for the app and the CLI alike: take the config
+/// lock, load the file once, apply `edit`, save, and release the lock. Read any input
+/// (stdin, files) before calling this, so the lock is held only for the change itself.
+///
+/// If the file does not exist, `edit` starts from `if_missing()`.
+pub fn update_config_at<T>(
+    path: &Path,
+    if_missing: impl FnOnce() -> AppConfig,
+    edit: impl FnOnce(&mut AppConfig) -> T,
+) -> Result<ConfigUpdate<T>, ConfigUpdateError> {
+    let _lock = lock_config_file(path);
+    let mut config = match AppConfig::try_load_existing_from(path) {
+        Ok(Some(config)) => config,
+        Ok(None) => if_missing(),
+        Err(err) => return Err(ConfigUpdateError::Load(err)),
+    };
+    let value = edit(&mut config);
+    if let Err(error) = config.save_to(path) {
+        return Err(ConfigUpdateError::Save { config, error });
+    }
+    Ok(ConfigUpdate {
+        fingerprint: ConfigFingerprint::of(path),
+        config,
+        value,
+    })
+}
+
 /// Hold an exclusive lock on `<config>.lock` while it lives. Take it around every
 /// load-change-save of the config, so the app and the CLI never write over each other.
 /// The lock is on a sidecar file because a save replaces `config.toml` itself.
@@ -839,5 +921,55 @@ targets = []
             assert!(ids.insert(t.id.clone()), "duplicate target id {}", t.id);
             assert!(t.threshold_gb > 0.0);
         }
+    }
+
+    #[test]
+    fn change_effect_scans_only_when_measurements_change() {
+        let old = AppConfig::with_presets(false);
+        let effect = |edit: &dyn Fn(&mut AppConfig)| {
+            let mut new = old.clone();
+            edit(&mut new);
+            ChangeEffect::between(&old, &new)
+        };
+        let none = ChangeEffect::default();
+        let reclassify = ChangeEffect { reclassify: true, ..none };
+        let scan = ChangeEffect { scan: true, ..none };
+
+        // Notes and app settings: redraw only.
+        assert_eq!(
+            effect(&|c| {
+                c.add_note(
+                    NoteSubject::target("rust-target"),
+                    NoteKind::Info,
+                    "t".into(),
+                    String::new(),
+                    "test".into(),
+                    false,
+                );
+            }),
+            none
+        );
+        assert_eq!(effect(&|c| c.desktop_notifications = !c.desktop_notifications), none);
+        assert_eq!(effect(&|c| c.alert_cooldown_minutes += 5), none);
+        // Interval: reschedule only.
+        assert_eq!(
+            effect(&|c| c.scan_interval_minutes += 1),
+            ChangeEffect { reschedule: true, ..none }
+        );
+        // Thresholds, watches, disabled or removed targets: reclassify.
+        assert_eq!(effect(&|c| c.disk_warn_percent -= 5), reclassify);
+        assert_eq!(effect(&|c| c.disk_settings_mut("/").enabled = false), reclassify);
+        assert_eq!(effect(&|c| c.targets[0].threshold_gb += 1.0), reclassify);
+        assert_eq!(effect(&|c| c.targets[0].enabled = false), reclassify);
+        assert_eq!(effect(&|c| { c.targets.remove(0); }), reclassify);
+        // Paths, depth, roots, newly enabled targets: scan.
+        assert_eq!(effect(&|c| c.project_roots.push("/tmp".into())), scan);
+        assert_eq!(effect(&|c| c.project_scan_max_depth += 1), scan);
+        let off = old.targets.iter().position(|t| !t.enabled).expect("a preset is off");
+        assert_eq!(effect(&|c| c.targets[off].enabled = true), scan);
+        assert_eq!(
+            effect(&|c| c.targets[0].kind = WatchKind::Paths { paths: vec!["/tmp".into()] }),
+            scan
+        );
     }
 }

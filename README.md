@@ -63,7 +63,9 @@ You can change the settings in three ways:
 
 - The **Settings** tab in the app.
 - The `disk-monitor-cli config` commands.
-- A text editor on `config.toml`. The app reads the changed file in a few seconds and does a new scan.
+- A text editor on `config.toml`. The app reads the changed file in a few seconds.
+
+All three ways have the same effect. A change to project roots, scan depth, target paths, or a target that you turn on starts a new scan. A change to a threshold or a watch applies to the last measurements at once, with no new scan. A change to notes or app settings needs no scan.
 
 `disk-monitor-cli config status` shows the paths that are in use.
 

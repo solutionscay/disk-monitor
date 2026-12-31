@@ -406,22 +406,7 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
         let used = total.saturating_sub(available);
         let used_percent = (used as f64 / total as f64) * 100.0;
 
-        let settings = config.disk_settings(&mount);
-        let warn = settings.warn_percent.unwrap_or(config.disk_warn_percent);
-        let critical = settings
-            .critical_percent
-            .unwrap_or(config.disk_critical_percent);
-        let severity = if !settings.enabled {
-            Severity::Ok
-        } else if used_percent >= critical as f64 {
-            Severity::Critical
-        } else if used_percent >= warn as f64 {
-            Severity::Warning
-        } else {
-            Severity::Ok
-        };
-
-        reports.push(DiskReport {
+        let mut report = DiskReport {
             name: disk.name().to_string_lossy().to_string(),
             mount_point: mount,
             file_system: fs_type,
@@ -429,19 +414,125 @@ pub fn scan_disks(config: &AppConfig) -> Vec<DiskReport> {
             available_bytes: available,
             used_bytes: used,
             used_percent,
-            severity,
-            watched: settings.enabled,
-            warn_percent: Some(warn),
-            critical_percent: Some(critical),
-        });
+            severity: Severity::Ok,
+            watched: true,
+            warn_percent: None,
+            critical_percent: None,
+        };
+        classify_disk(&mut report, config);
+        reports.push(report);
     }
 
-    reports.sort_by(|a, b| {
+    sort_disks(&mut reports);
+    reports
+}
+
+/// Set a disk's watch, thresholds and severity from the config. Uses the measured
+/// `used_percent`; reads nothing from the disk.
+fn classify_disk(disk: &mut DiskReport, config: &AppConfig) {
+    let settings = config.disk_settings(&disk.mount_point);
+    let warn = settings.warn_percent.unwrap_or(config.disk_warn_percent);
+    let critical = settings
+        .critical_percent
+        .unwrap_or(config.disk_critical_percent);
+    disk.severity = if !settings.enabled {
+        Severity::Ok
+    } else if disk.used_percent >= critical as f64 {
+        Severity::Critical
+    } else if disk.used_percent >= warn as f64 {
+        Severity::Warning
+    } else {
+        Severity::Ok
+    };
+    disk.watched = settings.enabled;
+    disk.warn_percent = Some(warn);
+    disk.critical_percent = Some(critical);
+}
+
+fn sort_disks(disks: &mut [DiskReport]) {
+    disks.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
             .then_with(|| a.mount_point.cmp(&b.mount_point))
     });
-    reports
+}
+
+/// Warning at the threshold, critical at twice the threshold.
+fn target_severity(total_bytes: u64, threshold_bytes: u64) -> Severity {
+    if total_bytes >= threshold_bytes.saturating_mul(2) && threshold_bytes > 0 {
+        Severity::Critical
+    } else if total_bytes >= threshold_bytes && threshold_bytes > 0 {
+        Severity::Warning
+    } else {
+        Severity::Ok
+    }
+}
+
+fn sort_targets(targets: &mut [TargetReport]) {
+    targets.sort_by(|a, b| {
+        b.enabled
+            .cmp(&a.enabled)
+            .then_with(|| b.severity.cmp(&a.severity))
+            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+    });
+}
+
+fn disabled_target_report(target: &WatchTarget) -> TargetReport {
+    TargetReport {
+        id: target.id.clone(),
+        name: target.name.clone(),
+        category: target.category.clone(),
+        description: target.description.clone(),
+        enabled: false,
+        total_bytes: 0,
+        threshold_bytes: (target.threshold_gb * BYTES_PER_GIB) as u64,
+        threshold_gb: target.threshold_gb,
+        match_count: 0,
+        top_hits: Vec::new(),
+        severity: Severity::Ok,
+        unreadable_count: 0,
+        unreadable: Vec::new(),
+    }
+}
+
+/// Apply new thresholds and watch settings to the measurements in `snapshot`, without a
+/// new scan: disk thresholds and watches, target thresholds, names, disabled and removed
+/// targets. Returns false, and changes nothing, if an enabled target has no measurement
+/// in the snapshot (it is new or was disabled); that needs a scan.
+pub fn reclassify(snapshot: &mut ScanSnapshot, config: &AppConfig) -> bool {
+    let measured = |id: &str| snapshot.targets.iter().any(|t| t.id == id && t.enabled);
+    if config.targets.iter().any(|t| t.enabled && !measured(&t.id)) {
+        return false;
+    }
+    for disk in &mut snapshot.disks {
+        classify_disk(disk, config);
+    }
+    sort_disks(&mut snapshot.disks);
+
+    let mut old: Vec<TargetReport> = std::mem::take(&mut snapshot.targets);
+    snapshot.targets = config
+        .targets
+        .iter()
+        .map(|target| {
+            if !target.enabled {
+                return disabled_target_report(target);
+            }
+            let ix = old
+                .iter()
+                .position(|r| r.id == target.id)
+                .expect("checked above: every enabled target is measured");
+            let mut report = old.swap_remove(ix);
+            report.name = target.name.clone();
+            report.category = target.category.clone();
+            report.description = target.description.clone();
+            report.threshold_gb = target.threshold_gb;
+            report.threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
+            report.severity = target_severity(report.total_bytes, report.threshold_bytes);
+            report
+        })
+        .collect();
+    sort_targets(&mut snapshot.targets);
+    true
 }
 
 /// Expand the configured project roots and keep the ones that can be listed. Roots that are
@@ -487,58 +578,52 @@ fn scan_targets_in_roots(
     roots: &[PathBuf],
     options: ScanOptions,
 ) -> Vec<TargetReport> {
+    // All enabled pattern targets are found in one walk per root.
+    let pattern_targets: Vec<(usize, &[String])> = config
+        .targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.enabled)
+        .filter_map(|(i, t)| match &t.kind {
+            WatchKind::ProjectPattern { dir_names } => Some((i, dir_names.as_slice())),
+            WatchKind::Paths { .. } => None,
+        })
+        .collect();
+    let mut found = discover_patterns(roots, &pattern_targets, config.project_scan_max_depth);
+
     let mut reports: Vec<TargetReport> = config
         .targets
         .iter()
-        .map(|target| {
-            scan_single_target(
-                target,
-                roots,
-                config.project_scan_max_depth,
-                options.max_hits_per_target,
-            )
+        .enumerate()
+        .map(|(i, target)| {
+            let pattern_result = found.iter_mut().find(|(ix, _)| *ix == i).map(|(_, r)| std::mem::take(r));
+            scan_single_target(target, pattern_result, options.max_hits_per_target)
         })
         .collect();
 
-    reports.sort_by(|a, b| {
-        b.enabled
-            .cmp(&a.enabled)
-            .then_with(|| b.severity.cmp(&a.severity))
-            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
-    });
+    sort_targets(&mut reports);
     reports
 }
 
+/// Build a target's report. A pattern target gets its matches from [`discover_patterns`].
 fn scan_single_target(
     target: &WatchTarget,
-    project_roots: &[PathBuf],
-    max_depth: usize,
+    pattern_result: Option<PatternResult>,
     max_hits: Option<usize>,
 ) -> TargetReport {
     let threshold_bytes = (target.threshold_gb * BYTES_PER_GIB) as u64;
     if !target.enabled {
-        return TargetReport {
-            id: target.id.clone(),
-            name: target.name.clone(),
-            category: target.category.clone(),
-            description: target.description.clone(),
-            enabled: false,
-            total_bytes: 0,
-            threshold_bytes,
-            threshold_gb: target.threshold_gb,
-            match_count: 0,
-            top_hits: Vec::new(),
-            severity: Severity::Ok,
-            unreadable_count: 0,
-            unreadable: Vec::new(),
-        };
+        return disabled_target_report(target);
     }
 
-    let mut issues = IssueLog::default();
-    let mut hits: Vec<TargetHit> = match &target.kind {
-        WatchKind::Paths { paths } => scan_explicit_paths(paths, &mut issues),
-        WatchKind::ProjectPattern { dir_names } => {
-            scan_project_patterns(project_roots, dir_names, max_depth, &mut issues)
+    let (mut hits, issues) = match &target.kind {
+        WatchKind::Paths { paths } => {
+            let mut issues = IssueLog::default();
+            (scan_explicit_paths(paths, &mut issues), issues)
+        }
+        WatchKind::ProjectPattern { .. } => {
+            let r = pattern_result.unwrap_or_default();
+            (r.hits, r.issues)
         }
     };
 
@@ -549,13 +634,7 @@ fn scan_single_target(
         hits.truncate(limit);
     }
 
-    let severity = if total_bytes >= threshold_bytes.saturating_mul(2) && threshold_bytes > 0 {
-        Severity::Critical
-    } else if total_bytes >= threshold_bytes && threshold_bytes > 0 {
-        Severity::Warning
-    } else {
-        Severity::Ok
-    };
+    let severity = target_severity(total_bytes, threshold_bytes);
 
     TargetReport {
         id: target.id.clone(),
@@ -610,7 +689,15 @@ fn scan_explicit_paths(paths: &[String], issues: &mut IssueLog) -> Vec<TargetHit
 /// Add the Docker size that the daemon gave (see [`crate::docker`]), or say why there is none.
 /// This reads only the cache file, so a slow daemon never makes a scan wait.
 fn docker_size_from_cache(path: &Path, hits: &mut Vec<TargetHit>, issues: &mut IssueLog) {
-    let cache = crate::docker::read_cache();
+    docker_size_from(&crate::docker::read_cache(), path, hits, issues);
+}
+
+fn docker_size_from(
+    cache: &crate::docker::DockerCache,
+    path: &Path,
+    hits: &mut Vec<TargetHit>,
+    issues: &mut IssueLog,
+) {
     if let Some(usage) = &cache.usage {
         hits.push(TargetHit {
             path: path.to_path_buf(),
@@ -639,61 +726,177 @@ fn docker_size_from_cache(path: &Path, hits: &mut Vec<TargetHit>, issues: &mut I
     }
 }
 
-fn scan_project_patterns(
+/// Put a new Docker refresh result into the targets that use the Docker daemon, without a
+/// scan: in each such target, only the Docker size and the Docker message change; the
+/// target's other paths (for example local Podman storage) keep their measurements. Then
+/// severities and order are recomputed. Returns true if a target changed.
+pub fn apply_docker_cache(
+    snapshot: &mut ScanSnapshot,
+    config: &AppConfig,
+    cache: &crate::docker::DockerCache,
+    max_hits: Option<usize>,
+) -> bool {
+    let mut changed = false;
+    for target in config.targets.iter().filter(|t| t.enabled) {
+        let WatchKind::Paths { paths } = &target.kind else {
+            continue;
+        };
+        let docker_paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| expand_tilde(p))
+            .filter(|p| crate::docker::needs_daemon(p))
+            .collect();
+        if docker_paths.is_empty() {
+            continue;
+        }
+        let Some(report) = snapshot
+            .targets
+            .iter_mut()
+            .find(|r| r.id == target.id && r.enabled)
+        else {
+            continue;
+        };
+        for path in &docker_paths {
+            // Take out the old Docker size and message.
+            let is_docker_hit = |h: &TargetHit| &h.path == path && h.source.is_some();
+            let old_bytes: u64 = report.top_hits.iter().filter(|h| is_docker_hit(h)).map(|h| h.bytes).sum();
+            let old_hits = report.top_hits.iter().filter(|h| is_docker_hit(h)).count();
+            report.top_hits.retain(|h| !is_docker_hit(h));
+            let is_docker_issue = |i: &ScanIssue| &i.path == path && i.kind == ScanIssueKind::Other;
+            let old_issues = report.unreadable.iter().filter(|i| is_docker_issue(i)).count();
+            report.unreadable.retain(|i| !is_docker_issue(i));
+            report.total_bytes = report.total_bytes.saturating_sub(old_bytes);
+            report.match_count = report.match_count.saturating_sub(old_hits);
+            report.unreadable_count = report.unreadable_count.saturating_sub(old_issues);
+
+            // Put in the new ones.
+            let mut hits = Vec::new();
+            let mut issues = IssueLog::default();
+            docker_size_from(cache, path, &mut hits, &mut issues);
+            report.total_bytes += hits.iter().map(|h| h.bytes).sum::<u64>();
+            report.match_count += hits.len();
+            report.top_hits.extend(hits);
+            report.unreadable_count += issues.count;
+            report.unreadable.extend(issues.kept);
+        }
+        report.top_hits.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        if let Some(limit) = max_hits {
+            report.top_hits.truncate(limit);
+        }
+        report.severity = target_severity(report.total_bytes, report.threshold_bytes);
+        changed = true;
+    }
+    if changed {
+        sort_targets(&mut snapshot.targets);
+    }
+    changed
+}
+
+/// The matches and unreadable paths of one pattern target.
+#[derive(Debug, Default)]
+struct PatternResult {
+    hits: Vec<TargetHit>,
+    issues: IssueLog,
+}
+
+/// Find the directories of all pattern targets in one depth-limited walk per root.
+///
+/// `targets` are (target index, directory names). At each directory the walk knows which
+/// targets can still match below it: a match ends the search inside that directory for
+/// that target only, and the walk does not enter a directory where no target is left.
+/// `.git` is never entered. Each matched directory is measured in full, whatever the
+/// depth limit. Each target keeps its own deduplication and unreadable paths, as if it
+/// had walked alone.
+fn discover_patterns(
     roots: &[PathBuf],
-    dir_names: &[String],
+    targets: &[(usize, &[String])],
     max_depth: usize,
-    issues: &mut IssueLog,
-) -> Vec<TargetHit> {
-    let wanted: HashSet<&str> = dir_names.iter().map(String::as_str).collect();
-    let mut seen = HashSet::new();
-    let mut hits = Vec::new();
+) -> Vec<(usize, PatternResult)> {
+    let mut results: Vec<(usize, PatternResult)> =
+        targets.iter().map(|(i, _)| (*i, PatternResult::default())).collect();
+    // A u64 mask holds 64 targets; more than that run in groups.
+    for (group_no, group) in targets.chunks(64).enumerate() {
+        let base = group_no * 64;
+        let all: u64 = if group.len() == 64 { u64::MAX } else { (1u64 << group.len()) - 1 };
+        let mut by_name: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+        for (bit, (_, names)) in group.iter().enumerate() {
+            for name in names.iter() {
+                *by_name.entry(name.as_str()).or_default() |= 1 << bit;
+            }
+        }
+        let mut seen: Vec<HashSet<PathBuf>> = vec![HashSet::new(); group.len()];
+        let record_for = |mask: u64, results: &mut Vec<(usize, PatternResult)>, f: &mut dyn FnMut(&mut IssueLog)| {
+            for bit in 0..group.len() {
+                if mask & (1 << bit) != 0 {
+                    f(&mut results[base + bit].1.issues);
+                }
+            }
+        };
 
-    for root in roots {
-        let mut iter = WalkDir::new(root)
-            .follow_links(false)
-            .max_depth(max_depth)
-            .into_iter();
-
-        while let Some(entry_res) = iter.next() {
-            let entry = match entry_res {
-                Ok(entry) => entry,
-                Err(err) => {
-                    issues.record_walk(root, &err);
+        for root in roots {
+            // (directory, targets still searched inside it), one entry per depth.
+            let mut open: Vec<(PathBuf, u64)> = vec![(root.clone(), all)];
+            let mut iter = WalkDir::new(root)
+                .follow_links(false)
+                .max_depth(max_depth)
+                .into_iter();
+            while let Some(entry_res) = iter.next() {
+                let entry = match entry_res {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        // An error reading a directory's contents belongs to the targets
+                        // searched inside it; any other error to those searched beside it.
+                        let depth = err.depth();
+                        let mask = match (err.path(), open.get(depth)) {
+                            (Some(p), Some((dir, m))) if p == dir => *m,
+                            _ => open.get(depth.saturating_sub(1)).map_or(all, |(_, m)| *m),
+                        };
+                        record_for(mask, &mut results, &mut |log| log.record_walk(root, &err));
+                        continue;
+                    }
+                };
+                if !entry.file_type().is_dir() || entry.depth() == 0 {
                     continue;
                 }
-            };
-            if !entry.file_type().is_dir() || entry.depth() == 0 {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if name == ".git" {
-                iter.skip_current_dir();
-                continue;
-            }
-            if wanted.contains(name.as_ref()) {
-                let path = entry.path().to_path_buf();
-                // Do not search inside a matched artifact directory for nested matches.
-                iter.skip_current_dir();
-                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if !seen.insert(canon) {
+                let depth = entry.depth();
+                open.truncate(depth);
+                let mask = open.last().map_or(0, |(_, m)| *m);
+                let name = entry.file_name().to_string_lossy();
+                if name == ".git" {
+                    iter.skip_current_dir();
                     continue;
                 }
-                let (bytes, modified_at) = measure_dir(&path, issues);
-                if bytes > 0 {
-                    hits.push(TargetHit {
-                        path,
-                        bytes,
-                        modified_at,
-                        source: None,
-                        measured_at: None,
-                    });
+                let matched = by_name.get(name.as_ref()).copied().unwrap_or(0) & mask;
+                if matched != 0 {
+                    let path = entry.path().to_path_buf();
+                    let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    for bit in 0..group.len() {
+                        if matched & (1 << bit) == 0 || !seen[bit].insert(canon.clone()) {
+                            continue;
+                        }
+                        let result = &mut results[base + bit].1;
+                        let (bytes, modified_at) = measure_dir(&path, &mut result.issues);
+                        if bytes > 0 {
+                            result.hits.push(TargetHit {
+                                path: path.clone(),
+                                bytes,
+                                modified_at,
+                                source: None,
+                                measured_at: None,
+                            });
+                        }
+                    }
+                }
+                let inside = mask & !matched;
+                if inside == 0 {
+                    iter.skip_current_dir();
+                } else {
+                    open.push((entry.path().to_path_buf(), inside));
                 }
             }
         }
     }
-
-    hits
+    results
 }
 
 /// Recursively sum file sizes and find the newest modification time inside `path`
@@ -985,5 +1188,231 @@ mod tests {
         let snap: ScanSnapshot = serde_json::from_str(json).unwrap();
         assert!(snap.root_issues.is_empty());
         assert_eq!(snap.targets[0].unreadable_count, 0);
+    }
+
+    #[test]
+    fn reclassify_applies_new_thresholds_without_a_scan() {
+        use crate::config::{WatchKind, WatchTarget};
+        let dir = std::env::temp_dir().join(format!("disk-monitor-reclass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), vec![1u8; 10_000]).unwrap();
+        let target = |id: &str, enabled: bool, gb: f64| WatchTarget {
+            id: id.into(),
+            name: id.into(),
+            category: String::new(),
+            description: String::new(),
+            enabled,
+            threshold_gb: gb,
+            builtin: false,
+            kind: WatchKind::Paths { paths: vec![dir.display().to_string()] },
+        };
+        let mut config = AppConfig::default();
+        config.targets = vec![target("t", true, 1.0), target("off", false, 1.0)];
+        let mut snap = run_scan(&config);
+        let bytes = snap.targets.iter().find(|t| t.id == "t").unwrap().total_bytes;
+        assert!(bytes > 0);
+
+        // A lower threshold, and disk thresholds that every used disk passes.
+        config.targets[0].threshold_gb = bytes as f64 / BYTES_PER_GIB * 0.75;
+        config.disk_warn_percent = 1;
+        config.disk_critical_percent = 2;
+        assert!(reclassify(&mut snap, &config));
+        let t = snap.targets.iter().find(|t| t.id == "t").unwrap();
+        assert_eq!(t.total_bytes, bytes, "same measurement");
+        assert_eq!(t.severity, Severity::Warning);
+        for d in snap.disks.iter().filter(|d| d.used_percent >= 2.0) {
+            assert_eq!(d.severity, Severity::Critical, "{}", d.mount_point);
+        }
+
+        // Disabled and removed targets need no scan.
+        config.targets[0].enabled = false;
+        config.targets.pop();
+        assert!(reclassify(&mut snap, &config));
+        assert_eq!(snap.targets.len(), 1);
+        assert!(!snap.targets[0].enabled);
+
+        // A newly enabled target has no measurement: that needs a scan.
+        config.targets[0].enabled = true;
+        assert!(!reclassify(&mut snap, &config));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 3: a Docker refresh changes only the Docker part of a target. The
+    /// target's local paths keep their measurements, and a failed refresh shows its error.
+    #[test]
+    fn docker_refresh_updates_only_the_docker_part() {
+        use crate::config::{WatchKind, WatchTarget};
+        use crate::docker::{DOCKER_ROOT, DockerCache, DockerUsage, needs_daemon};
+        if !needs_daemon(Path::new(DOCKER_ROOT)) {
+            return; // Only where the daemon is needed: Linux, Docker root not readable.
+        }
+        let dir = std::env::temp_dir().join(format!("disk-monitor-dockerpart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), vec![1u8; 10_000]).unwrap();
+        let mut config = AppConfig::default();
+        config.targets = vec![WatchTarget {
+            id: "containers".into(),
+            name: "Containers".into(),
+            category: String::new(),
+            description: String::new(),
+            enabled: true,
+            threshold_gb: 15.0,
+            builtin: false,
+            kind: WatchKind::Paths {
+                paths: vec![dir.display().to_string(), DOCKER_ROOT.into()],
+            },
+        }];
+        let mut snap = run_scan(&config);
+        let local = |s: &ScanSnapshot| {
+            s.targets[0].top_hits.iter().filter(|h| h.source.is_none()).map(|h| h.bytes).sum::<u64>()
+        };
+        let local_bytes = local(&snap);
+        assert!(local_bytes > 0);
+
+        let now = Local::now();
+        let ok = DockerCache {
+            usage: Some(DockerUsage { bytes: 40 * (1 << 30), measured_at: now, parts: vec![] }),
+            error: None,
+            checked_at: Some(now),
+        };
+        assert!(apply_docker_cache(&mut snap, &config, &ok, Some(25)));
+        let t = &snap.targets[0];
+        assert_eq!(local(&snap), local_bytes, "local path kept");
+        assert_eq!(t.total_bytes, local_bytes + 40 * (1 << 30));
+        assert_eq!(t.severity, Severity::Critical);
+        assert!(t.unreadable.iter().all(|i| i.path != Path::new(DOCKER_ROOT)));
+
+        // A failed refresh after a good one keeps the old size and says so.
+        let failed = DockerCache { error: Some("daemon down".into()), ..ok.clone() };
+        assert!(apply_docker_cache(&mut snap, &config, &failed, Some(25)));
+        let t = &snap.targets[0];
+        assert_eq!(t.total_bytes, local_bytes + 40 * (1 << 30));
+        assert_eq!(t.top_hits.iter().filter(|h| h.source.is_some()).count(), 1, "no double count");
+        assert!(t.unreadable.iter().any(|i| i.message.contains("daemon down")));
+        assert_eq!(t.unreadable_count, t.unreadable.len());
+
+        // A failed refresh with no size: local bytes only, and the error.
+        let none = DockerCache { usage: None, error: Some("no docker".into()), checked_at: Some(now) };
+        assert!(apply_docker_cache(&mut snap, &config, &none, Some(25)));
+        let t = &snap.targets[0];
+        assert_eq!(t.total_bytes, local_bytes);
+        assert_eq!(t.severity, Severity::Ok);
+        assert_eq!(t.unreadable.iter().filter(|i| i.message.contains("no docker")).count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The walk before review finding 2: one walk per target. Kept here only to check that
+    /// the single walk finds the same directories, sizes and unreadable paths.
+    fn scan_project_patterns(
+        roots: &[PathBuf],
+        dir_names: &[String],
+        max_depth: usize,
+        issues: &mut IssueLog,
+    ) -> Vec<TargetHit> {
+        let wanted: HashSet<&str> = dir_names.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        let mut hits = Vec::new();
+    
+        for root in roots {
+            let mut iter = WalkDir::new(root)
+                .follow_links(false)
+                .max_depth(max_depth)
+                .into_iter();
+    
+            while let Some(entry_res) = iter.next() {
+                let entry = match entry_res {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        issues.record_walk(root, &err);
+                        continue;
+                    }
+                };
+                if !entry.file_type().is_dir() || entry.depth() == 0 {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy();
+                if name == ".git" {
+                    iter.skip_current_dir();
+                    continue;
+                }
+                if wanted.contains(name.as_ref()) {
+                    let path = entry.path().to_path_buf();
+                    // Do not search inside a matched artifact directory for nested matches.
+                    iter.skip_current_dir();
+                    let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if !seen.insert(canon) {
+                        continue;
+                    }
+                    let (bytes, modified_at) = measure_dir(&path, issues);
+                    if bytes > 0 {
+                        hits.push(TargetHit {
+                            path,
+                            bytes,
+                            modified_at,
+                            source: None,
+                            measured_at: None,
+                        });
+                    }
+                }
+            }
+        }
+    
+        hits
+    }
+
+    /// Review finding 2: one walk per root finds what one walk per target found.
+    #[test]
+    fn one_walk_finds_what_per_target_walks_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("disk-monitor-onewalk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mk = |rel: &str, bytes: usize| {
+            let p = root.join(rel);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("f"), vec![1u8; bytes]).unwrap();
+        };
+        mk("app/node_modules", 5_000);
+        mk("app/node_modules/pkg/target", 7_000); // nested: rust target inside node_modules
+        mk("app/node_modules/pkg/node_modules", 3_000); // nested match for the same target
+        mk("rs/target", 9_000);
+        mk("rs/.git/target", 1_000); // never entered
+        mk("py/.venv", 2_000);
+        mk("py/.venv/lib/__pycache__", 1_000); // nested match for the same target
+        mk("deep/a/b/c/d/e/target", 4_000); // beyond depth 4
+        mk("locked/x", 10);
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(root.join("rs"), root.join("rs-link")).unwrap();
+
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rust = names(&["target"]);
+        let node = names(&["node_modules"]);
+        let py = names(&[".venv", "__pycache__"]);
+        let targets: Vec<(usize, &[String])> = vec![(0, &rust), (1, &node), (2, &py)];
+        let roots = vec![root.clone(), root.join("rs")]; // overlapping roots: dedup
+        let new = discover_patterns(&roots, &targets, 4);
+        for (ix, dirs) in [(0usize, &rust), (1, &node), (2, &py)] {
+            let mut old_issues = IssueLog::default();
+            let mut old = scan_project_patterns(&roots, dirs, 4, &mut old_issues);
+            let mut got = new.iter().find(|(i, _)| *i == ix).unwrap().1.hits.clone();
+            old.sort_by(|a, b| a.path.cmp(&b.path));
+            got.sort_by(|a, b| a.path.cmp(&b.path));
+            let paths = |h: &[TargetHit]| h.iter().map(|h| (h.path.clone(), h.bytes)).collect::<Vec<_>>();
+            assert_eq!(paths(&got), paths(&old), "target {ix}");
+            let issues = &new.iter().find(|(i, _)| *i == ix).unwrap().1.issues;
+            assert_eq!(issues.count, old_issues.count, "target {ix} issue count");
+            let ip = |l: &IssueLog| l.kept.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+            assert_eq!(ip(issues), ip(&old_issues), "target {ix} issue paths");
+        }
+        // The nested target inside node_modules is found for the rust target.
+        let rust_hits = &new.iter().find(|(i, _)| *i == 0).unwrap().1.hits;
+        assert!(rust_hits.iter().any(|h| h.path.ends_with("node_modules/pkg/target")));
+        assert!(!rust_hits.iter().any(|h| h.path.components().any(|c| c.as_os_str() == ".git")));
+
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

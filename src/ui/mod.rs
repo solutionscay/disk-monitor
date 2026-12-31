@@ -1,9 +1,8 @@
 pub mod harbor;
 
-use crate::alerts::AlertEngine;
-use crate::tray::TrayController;
+pub use crate::monitor::SharedMonitor;
 use disk_monitor::config::{
-    AppConfig, ConfigFingerprint, Note, NoteKind, NoteSubject, WatchKind, WatchTarget,
+    AppConfig, Note, NoteKind, NoteSubject, WatchKind, WatchTarget,
     config_path, default_watch_targets,
 };
 use disk_monitor::scanner::{
@@ -31,28 +30,7 @@ use harbor::*;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-
-
-/// Shared application state accessed by both the background scanner thread and GPUI views.
-pub struct SharedMonitor {
-    pub config: AppConfig,
-    pub snapshot: Option<ScanSnapshot>,
-    pub scanning: bool,
-    /// When the scan in progress started (None when idle).
-    pub scan_started_at: Option<std::time::Instant>,
-    pub alerts: AlertEngine,
-    pub status_message: Option<String>,
-    pub tray: Option<Arc<TrayController>>,
-    pub scan_trigger: Sender<()>,
-    pub generation: Arc<AtomicU64>,
-    /// Version of `config.toml` that `config` was last loaded from or saved to.
-    pub config_fingerprint: Option<ConfigFingerprint>,
-    /// Demo mode: made-up data, and config changes stay in memory.
-    pub demo: bool,
-}
 
 /// Initial tab and expanded rows, from `--tab` and `--expand`.
 #[derive(Clone, Default)]
@@ -95,97 +73,6 @@ pub fn set_initial_view(tab: Option<&str>, expand: Option<&str>, compose: Option
         expand,
         compose: compose.map(str::to_string),
     });
-}
-
-impl SharedMonitor {
-    pub fn trigger_scan(&self) {
-        let _ = self.scan_trigger.send(());
-    }
-
-    pub fn bump(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Apply a settings change from the window and save it.
-    ///
-    /// Under the config file lock, the change is applied on top of the file as it is on disk
-    /// now, so an edit by the CLI or an agent is never written over. If the file cannot be
-    /// read or parsed, nothing is saved and the window shows the error.
-    pub fn apply_config_change(&mut self, f: impl FnOnce(&mut AppConfig)) -> bool {
-        if self.demo {
-            f(&mut self.config);
-            self.bump();
-            return true;
-        }
-        self.apply_config_change_at(&config_path(), f)
-    }
-
-    fn apply_config_change_at(
-        &mut self,
-        path: &std::path::Path,
-        f: impl FnOnce(&mut AppConfig),
-    ) -> bool {
-        let _lock = disk_monitor::config::lock_config_file(path);
-        match AppConfig::try_load_existing_from(path) {
-            Ok(Some(cfg)) => self.config = cfg,
-            // No file: build on the settings in memory and create it.
-            Ok(None) => {}
-            Err(err) => {
-                self.status_message =
-                    Some(format!("Change not saved. Fix config.toml first: {err}"));
-                self.bump();
-                return false;
-            }
-        }
-        f(&mut self.config);
-        let saved = match self.config.save_to(path) {
-            Ok(()) => {
-                self.status_message = None;
-                true
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Config save failed: {err}"));
-                false
-            }
-        };
-        self.config_fingerprint = ConfigFingerprint::of(path);
-        self.bump();
-        saved
-    }
-
-    /// Reload `config.toml` if another process (the CLI, an agent) changed it since it was
-    /// last loaded or saved here. Returns true if the in-memory config was replaced.
-    ///
-    /// A file that cannot be read or parsed keeps the current settings and shows the error in
-    /// the window. A deleted file keeps the current settings.
-    pub fn reload_config_if_changed(&mut self) -> bool {
-        if self.demo {
-            return false;
-        }
-        self.reload_config_from_if_changed(&config_path())
-    }
-
-    fn reload_config_from_if_changed(&mut self, path: &std::path::Path) -> bool {
-        let current = ConfigFingerprint::of(path);
-        if current == self.config_fingerprint {
-            return false;
-        }
-        self.config_fingerprint = current;
-        match AppConfig::try_load_existing_from(path) {
-            Ok(Some(cfg)) => {
-                self.config = cfg;
-                self.status_message = None;
-                self.bump();
-                true
-            }
-            Ok(None) => false,
-            Err(err) => {
-                self.status_message = Some(format!("Config not reloaded: {err}"));
-                self.bump();
-                false
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,14 +191,13 @@ impl DiskMonitorView {
         view
     }
 
-    fn mutate_config<F>(&mut self, cx: &mut Context<Self>, trigger_rescan: bool, f: F)
+    fn mutate_config<F>(&mut self, cx: &mut Context<Self>, f: F)
     where
-        F: FnOnce(&mut AppConfig),
+        F: FnOnce(&mut AppConfig) + Send + 'static,
     {
+        // The config worker saves the change; this only queues it.
         if let Ok(mut guard) = self.shared.lock() {
-            if guard.apply_config_change(f) && trigger_rescan {
-                guard.trigger_scan();
-            }
+            guard.change_config(f);
         }
         cx.notify();
     }
@@ -558,7 +444,7 @@ impl DiskMonitorView {
         }
         let (subject, editing, kind, pinned) =
             (form.subject.clone(), form.editing.clone(), form.kind, form.pinned);
-        self.mutate_config(cx, false, move |cfg| match editing {
+        self.mutate_config(cx, move |cfg| match editing {
             Some(id) => {
                 if let Some(note) = cfg.note_mut(&id) {
                     note.kind = kind;
@@ -577,7 +463,7 @@ impl DiskMonitorView {
 
     fn delete_note_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.note_form.as_ref().and_then(|f| f.editing.clone()) {
-            self.mutate_config(cx, false, move |cfg| {
+            self.mutate_config(cx, move |cfg| {
                 cfg.remove_note(&id);
             });
         }
@@ -754,7 +640,7 @@ impl DiskMonitorView {
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     let val = *checked;
                                     let mount = mount_toggle.clone();
-                                    this.mutate_config(cx, true, move |cfg| {
+                                    this.mutate_config(cx, move |cfg| {
                                         cfg.disk_settings_mut(&mount).enabled = val;
                                         cfg.prune_disk_settings();
                                     });
@@ -788,7 +674,7 @@ impl DiskMonitorView {
             cx.notify();
             return;
         }
-        self.mutate_config(cx, true, |cfg| {
+        self.mutate_config(cx, move |cfg| {
             if !cfg.project_roots.contains(&raw) {
                 cfg.project_roots.push(raw);
             }
@@ -850,7 +736,7 @@ impl DiskMonitorView {
             kind,
         };
 
-        self.mutate_config(cx, true, |cfg| {
+        self.mutate_config(cx, move |cfg| {
             cfg.targets.push(target);
         });
         self.target_name_input
@@ -1342,12 +1228,12 @@ impl DiskMonitorView {
                 "warn-dec",
                 "warn-inc",
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, true, |c| {
+                    this.mutate_config(cx, move |c| {
                         c.disk_warn_percent = c.disk_warn_percent.saturating_sub(5).max(50);
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, true, |c| {
+                    this.mutate_config(cx, move |c| {
                         c.disk_warn_percent =
                             (c.disk_warn_percent + 5).min(c.disk_critical_percent.saturating_sub(5));
                     });
@@ -1359,7 +1245,7 @@ impl DiskMonitorView {
                 "crit-dec",
                 "crit-inc",
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, true, |c| {
+                    this.mutate_config(cx, move |c| {
                         c.disk_critical_percent = c
                             .disk_critical_percent
                             .saturating_sub(5)
@@ -1367,7 +1253,7 @@ impl DiskMonitorView {
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, true, |c| {
+                    this.mutate_config(cx, move |c| {
                         c.disk_critical_percent = (c.disk_critical_percent + 5).min(98);
                     });
                 }),
@@ -1378,7 +1264,7 @@ impl DiskMonitorView {
                 "int-dec",
                 "int-inc",
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, false, |c| {
+                    this.mutate_config(cx, move |c| {
                         c.scan_interval_minutes = match c.scan_interval_minutes {
                             0..=5 => 1,
                             6..=15 => 5,
@@ -1388,7 +1274,7 @@ impl DiskMonitorView {
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, false, |c| {
+                    this.mutate_config(cx, move |c| {
                         c.scan_interval_minutes = match c.scan_interval_minutes {
                             0..=1 => 5,
                             2..=5 => 15,
@@ -1404,12 +1290,12 @@ impl DiskMonitorView {
                 "cool-dec",
                 "cool-inc",
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, false, |c| {
+                    this.mutate_config(cx, move |c| {
                         c.alert_cooldown_minutes = c.alert_cooldown_minutes.saturating_sub(15).max(5);
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    this.mutate_config(cx, false, |c| {
+                    this.mutate_config(cx, move |c| {
                         c.alert_cooldown_minutes = (c.alert_cooldown_minutes + 15).min(360);
                     });
                 }),
@@ -1424,7 +1310,7 @@ impl DiskMonitorView {
                             .checked(config.desktop_notifications)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let val = *checked;
-                                this.mutate_config(cx, false, |c| c.desktop_notifications = val);
+                                this.mutate_config(cx, move |c| c.desktop_notifications = val);
                             })),
                     ),
             )
@@ -1441,7 +1327,7 @@ impl DiskMonitorView {
                             .checked(config.run_in_background)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let val = *checked;
-                                this.mutate_config(cx, false, |c| c.run_in_background = val);
+                                this.mutate_config(cx, move |c| c.run_in_background = val);
                             })),
                     ),
             )
@@ -1464,7 +1350,7 @@ impl DiskMonitorView {
                             .ghost()
                             .label("Remove")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mutate_config(cx, true, |c| {
+                                this.mutate_config(cx, move |c| {
                                     if idx < c.project_roots.len() {
                                         c.project_roots.remove(idx);
                                     }
@@ -1493,7 +1379,7 @@ impl DiskMonitorView {
                     .ghost()
                     .label("Reset preloaded")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.mutate_config(cx, true, |c| {
+                        this.mutate_config(cx, move |c| {
                             c.targets = default_watch_targets();
                         });
                     }))
@@ -1508,7 +1394,7 @@ impl DiskMonitorView {
                             .checked(enabled)
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                 let val = *checked;
-                                this.mutate_config(cx, true, |c| {
+                                this.mutate_config(cx, move |c| {
                                     if let Some(t) = c.targets.get_mut(idx) {
                                         t.enabled = val;
                                     }
@@ -1542,14 +1428,14 @@ impl DiskMonitorView {
                         SharedString::from(format!("th-dec-{idx}")),
                         SharedString::from(format!("th-inc-{idx}")),
                         cx.listener(move |this, _, _, cx| {
-                            this.mutate_config(cx, true, |c| {
+                            this.mutate_config(cx, move |c| {
                                 if let Some(t) = c.targets.get_mut(idx) {
                                     t.threshold_gb = (t.threshold_gb - 1.0).max(0.5);
                                 }
                             });
                         }),
                         cx.listener(move |this, _, _, cx| {
-                            this.mutate_config(cx, true, |c| {
+                            this.mutate_config(cx, move |c| {
                                 if let Some(t) = c.targets.get_mut(idx) {
                                     t.threshold_gb = (t.threshold_gb + 1.0).min(500.0);
                                 }
@@ -1564,7 +1450,7 @@ impl DiskMonitorView {
                                 .icon(IconName::Close)
                                 .tooltip("Remove target")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mutate_config(cx, true, |c| {
+                                    this.mutate_config(cx, move |c| {
                                         if idx < c.targets.len() {
                                             c.targets.remove(idx);
                                         }
@@ -2125,103 +2011,4 @@ fn stepper_row(
     row()
         .child(label_cell(label))
         .child(stepper(value, dec_id.into(), inc_id.into(), on_dec, on_inc))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn monitor(config: AppConfig, fingerprint: Option<ConfigFingerprint>) -> SharedMonitor {
-        let (scan_trigger, _rx) = std::sync::mpsc::channel();
-        SharedMonitor {
-            config,
-            snapshot: None,
-            scanning: false,
-            scan_started_at: None,
-            alerts: AlertEngine::new(),
-            status_message: None,
-            tray: None,
-            scan_trigger,
-            generation: Arc::new(AtomicU64::new(0)),
-            config_fingerprint: fingerprint,
-            demo: false,
-        }
-    }
-
-    #[test]
-    fn window_change_keeps_a_cli_change_made_since_the_last_reload() {
-        let dir = std::env::temp_dir().join(format!("disk-monitor-apply-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("config.toml");
-        AppConfig::with_presets(false).save_to(&path).unwrap();
-        let mut shared = monitor(
-            AppConfig::try_load_existing_from(&path).unwrap().unwrap(),
-            ConfigFingerprint::of(&path),
-        );
-
-        // The CLI adds a note. The window has not reloaded yet.
-        let mut cli = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
-        cli.add_note(
-            NoteSubject::target("rust-target"),
-            NoteKind::Decision,
-            "from the CLI".into(),
-            String::new(),
-            "agent:test".into(),
-            false,
-        );
-        cli.save_to(&path).unwrap();
-
-        // The user changes a setting in the window: the note survives.
-        assert!(shared.apply_config_change_at(&path, |c| c.disk_warn_percent = 70));
-        let on_disk = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
-        assert_eq!(on_disk.disk_warn_percent, 70);
-        assert!(on_disk.notes.iter().any(|n| n.title == "from the CLI"));
-
-        // A broken file is not written over, and the window says why.
-        fs::write(&path, "not = = toml").unwrap();
-        assert!(!shared.apply_config_change_at(&path, |c| c.disk_warn_percent = 60));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "not = = toml");
-        assert!(shared.status_message.as_deref().unwrap_or("").contains("Change not saved"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reload_picks_up_external_config_changes() {
-        let dir = std::env::temp_dir().join(format!("disk-monitor-reload-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("config.toml");
-
-        // App starts unconfigured: no file yet.
-        let mut shared = monitor(AppConfig::default(), ConfigFingerprint::of(&path));
-        assert!(!shared.reload_config_from_if_changed(&path));
-
-        // The CLI writes a configuration.
-        let mut external = AppConfig::with_presets(false);
-        external.project_roots = vec!["/tmp/projects".into()];
-        external.save_to(&path).unwrap();
-        assert!(shared.reload_config_from_if_changed(&path));
-        assert_eq!(shared.config.project_roots, vec!["/tmp/projects".to_string()]);
-        assert!(!shared.config.targets.is_empty());
-        assert!(shared.generation.load(Ordering::Relaxed) > 0);
-
-        // Unchanged file: no reload.
-        assert!(!shared.reload_config_from_if_changed(&path));
-
-        // A broken file keeps the current settings and reports the error.
-        fs::write(&path, "not = = toml").unwrap();
-        assert!(!shared.reload_config_from_if_changed(&path));
-        assert_eq!(shared.config.project_roots, vec!["/tmp/projects".to_string()]);
-        assert!(shared.status_message.as_deref().unwrap_or("").contains("Config not reloaded"));
-
-        // Fixing the file reloads it and clears the error.
-        external.project_roots.push("/tmp/more".into());
-        external.save_to(&path).unwrap();
-        assert!(shared.reload_config_from_if_changed(&path));
-        assert_eq!(shared.config.project_roots.len(), 2);
-        assert!(shared.status_message.is_none());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
 }

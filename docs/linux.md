@@ -62,7 +62,7 @@ disk-monitor-cli config disk /boot/efi --disable
 
 Only root can read `/var/lib/docker`. Membership in the `docker` group does not change this. Thus the `containers` target gets the Docker size from the Docker daemon, with `docker system df`. The size is the total of images, containers, local volumes and the build cache. It counts toward the limit of the target, so it can send an alert.
 
-The daemon can be slow to answer. Thus the app asks it in the background, at most one time in 10 minutes, and stops the command after 60 seconds. A scan uses the last size and never waits for the daemon. The target shows where the size comes from and how old it is.
+The daemon can be slow to answer. Thus the app asks it in the background, at most one time in 10 minutes, and stops the command after 60 seconds. A scan uses the last size and never waits for the daemon. When a new size arrives, the app updates only the Docker part of the targets that use it, with no new scan. The target shows where the size comes from and how old it is.
 
 If the app cannot get a size, the target shows the reason in place of a size:
 

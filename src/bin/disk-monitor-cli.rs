@@ -1,7 +1,8 @@
 use chrono::{DateTime, Local};
 use disk_monitor::config::{
-    AppConfig, Note, NoteKind, NoteSubject, WatchKind, WatchTarget, config_path,
-    default_watch_targets, detect_default_project_roots, normalize_mount,
+    AppConfig, ConfigUpdateError, Note, NoteKind, NoteSubject, WatchKind, WatchTarget, config_path,
+    default_watch_targets, detect_default_project_roots, lock_config_file, normalize_mount,
+    update_config_at,
 };
 use disk_monitor::scanner::{
     ScanIssue, ScanIssueKind, ScanOptions, ScanSnapshot, Severity, display_path, format_bytes,
@@ -135,21 +136,6 @@ fn main() {
         .unwrap_or("scan");
 
     let json = has_flag(&args, "--json") || has_flag(&args, "-j");
-
-    // Commands that can change config.toml hold the config lock until the process exits,
-    // so they never write over a change the running app makes at the same time.
-    let _config_lock = matches!(subcmd, "config" | "notes")
-        .then(|| disk_monitor::config::lock_config_file(&config_path()));
-    // A config.toml that does not parse would load as an empty config, and the next save
-    // would replace the file with it. Stop instead. `init` and `reset` can still replace it,
-    // and `show` and `status` only read it.
-    let replaces_file = subcmd == "config"
-        && matches!(args.get(1).map(String::as_str), Some("init" | "reset" | "show" | "status" | "--help" | "-h"));
-    if matches!(subcmd, "config" | "notes") && !replaces_file {
-        if let Err(err) = AppConfig::try_load_existing_from(&config_path()) {
-            die(&format!("config.toml has an error; fix it first: {err}"));
-        }
-    }
 
     match subcmd {
         "scan" => {
@@ -346,10 +332,6 @@ fn handle_config_cmd(args: &[String], json: bool) {
             let detect_roots = has_flag(args, "--detect-roots");
             let force = has_flag(args, "--force");
 
-            if AppConfig::is_configured() && !force {
-                die("Config already exists. Pass --force to overwrite or use `config set` / `config target` / `config root`.");
-            }
-
             let cfg = if use_presets {
                 AppConfig::with_presets(detect_roots)
             } else {
@@ -360,15 +342,25 @@ fn handle_config_cmd(args: &[String], json: bool) {
                 c
             };
 
-            save_or_die(&cfg);
+            {
+                // Replace the file as a whole; it may not parse, so do not load it.
+                let _lock = lock_config_file(&config_path());
+                if AppConfig::is_configured() && !force {
+                    die("Config already exists. Pass --force to overwrite or use `config set` / `config target` / `config root`.");
+                }
+                save_or_die(&cfg);
+            }
             emit_config_result("initialized", &cfg, json);
         }
         "reset" => {
             let path = config_path();
-            if path.exists()
-                && let Err(e) = fs::remove_file(&path)
             {
-                die(&format!("Failed to remove {}: {e}", path.display()));
+                let _lock = lock_config_file(&path);
+                if path.exists()
+                    && let Err(e) = fs::remove_file(&path)
+                {
+                    die(&format!("Failed to remove {}: {e}", path.display()));
+                }
             }
             if json {
                 let payload = serde_json::json!({
@@ -382,61 +374,61 @@ fn handle_config_cmd(args: &[String], json: bool) {
             }
         }
         "set" => {
-            let mut cfg = AppConfig::load();
-            let mut changed = false;
+            let (cfg, ()) = update_or_die(|cfg| {
+                let mut changed = false;
 
-            if let Some(v) = parse_u8_flag(args, "--disk-warn") {
-                if !(1..=99).contains(&v) {
-                    die("--disk-warn must be between 1 and 99");
+                if let Some(v) = parse_u8_flag(args, "--disk-warn") {
+                    if !(1..=99).contains(&v) {
+                        die("--disk-warn must be between 1 and 99");
+                    }
+                    cfg.disk_warn_percent = v;
+                    changed = true;
                 }
-                cfg.disk_warn_percent = v;
-                changed = true;
-            }
-            if let Some(v) = parse_u8_flag(args, "--disk-critical") {
-                if !(1..=99).contains(&v) {
-                    die("--disk-critical must be between 1 and 99");
+                if let Some(v) = parse_u8_flag(args, "--disk-critical") {
+                    if !(1..=99).contains(&v) {
+                        die("--disk-critical must be between 1 and 99");
+                    }
+                    cfg.disk_critical_percent = v;
+                    changed = true;
                 }
-                cfg.disk_critical_percent = v;
-                changed = true;
-            }
-            if cfg.disk_warn_percent >= cfg.disk_critical_percent {
-                die("--disk-warn must be less than --disk-critical");
-            }
-            if let Some(v) = parse_u64_flag(args, "--scan-interval") {
-                if v == 0 {
-                    die("--scan-interval must be >= 1 minute");
+                if cfg.disk_warn_percent >= cfg.disk_critical_percent {
+                    die("--disk-warn must be less than --disk-critical");
                 }
-                cfg.scan_interval_minutes = v;
-                changed = true;
-            }
-            if let Some(v) = parse_u64_flag(args, "--alert-cooldown") {
-                if v == 0 {
-                    die("--alert-cooldown must be >= 1 minute");
+                if let Some(v) = parse_u64_flag(args, "--scan-interval") {
+                    if v == 0 {
+                        die("--scan-interval must be >= 1 minute");
+                    }
+                    cfg.scan_interval_minutes = v;
+                    changed = true;
                 }
-                cfg.alert_cooldown_minutes = v;
-                changed = true;
-            }
-            if let Some(v) = parse_bool_flag(args, "--notifications") {
-                cfg.desktop_notifications = v;
-                changed = true;
-            }
-            if let Some(v) = parse_bool_flag(args, "--background") {
-                cfg.run_in_background = v;
-                changed = true;
-            }
-            if let Some(v) = parse_usize_flag(args, "--max-depth") {
-                if !(1..=20).contains(&v) {
-                    die("--max-depth must be between 1 and 20");
+                if let Some(v) = parse_u64_flag(args, "--alert-cooldown") {
+                    if v == 0 {
+                        die("--alert-cooldown must be >= 1 minute");
+                    }
+                    cfg.alert_cooldown_minutes = v;
+                    changed = true;
                 }
-                cfg.project_scan_max_depth = v;
-                changed = true;
-            }
+                if let Some(v) = parse_bool_flag(args, "--notifications") {
+                    cfg.desktop_notifications = v;
+                    changed = true;
+                }
+                if let Some(v) = parse_bool_flag(args, "--background") {
+                    cfg.run_in_background = v;
+                    changed = true;
+                }
+                if let Some(v) = parse_usize_flag(args, "--max-depth") {
+                    if !(1..=20).contains(&v) {
+                        die("--max-depth must be between 1 and 20");
+                    }
+                    cfg.project_scan_max_depth = v;
+                    changed = true;
+                }
 
-            if !changed {
-                die("No settings provided to `config set`. See `disk-monitor-cli config --help`.");
-            }
+                if !changed {
+                    die("No settings provided to `config set`. See `disk-monitor-cli config --help`.");
+                }
 
-            save_or_die(&cfg);
+            });
             emit_config_result("updated", &cfg, json);
         }
         "root" => handle_root_cmd(&args[1..], json),
@@ -454,7 +446,7 @@ fn handle_root_cmd(args: &[String], json: bool) {
     let action = args.first().map(String::as_str).unwrap_or("list");
     match action {
         "list" => {
-            let cfg = AppConfig::load();
+            let cfg = load_or_die();
             if json {
                 let payload = serde_json::json!({
                     "configured": AppConfig::is_configured(),
@@ -473,23 +465,23 @@ fn handle_root_cmd(args: &[String], json: bool) {
         "add" => {
             let path = positional_arg(args, 1)
                 .unwrap_or_else(|| die("Usage: disk-monitor-cli config root add <path>"));
-            let mut cfg = AppConfig::load();
-            if !cfg.project_roots.contains(&path) {
-                cfg.project_roots.push(path);
-            }
-            save_or_die(&cfg);
+            let (cfg, ()) = update_or_die(|cfg| {
+                if !cfg.project_roots.contains(&path) {
+                    cfg.project_roots.push(path);
+                }
+            });
             emit_config_result("root_added", &cfg, json);
         }
         "remove" => {
             let path = positional_arg(args, 1)
                 .unwrap_or_else(|| die("Usage: disk-monitor-cli config root remove <path>"));
-            let mut cfg = AppConfig::load();
-            let before = cfg.project_roots.len();
-            cfg.project_roots.retain(|r| r != &path);
-            if cfg.project_roots.len() == before {
-                die(&format!("Project root not found: {path}"));
-            }
-            save_or_die(&cfg);
+            let (cfg, ()) = update_or_die(|cfg| {
+                let before = cfg.project_roots.len();
+                cfg.project_roots.retain(|r| r != &path);
+                if cfg.project_roots.len() == before {
+                    die(&format!("Project root not found: {path}"));
+                }
+            });
             emit_config_result("root_removed", &cfg, json);
         }
         other => die(&format!(
@@ -506,7 +498,7 @@ fn handle_target_cmd(args: &[String], json: bool) {
             let targets = if show_presets {
                 default_watch_targets()
             } else {
-                AppConfig::load().targets
+                load_or_die().targets
             };
             if json {
                 let payload = serde_json::json!({
@@ -530,25 +522,25 @@ fn handle_target_cmd(args: &[String], json: bool) {
             let id = positional_arg(args, 1)
                 .unwrap_or_else(|| die("Usage: disk-monitor-cli config target add-preset <id|all>"));
             let presets = default_watch_targets();
-            let mut cfg = AppConfig::load();
-            if id == "all" {
-                for preset in presets {
-                    if !cfg.targets.iter().any(|t| t.id == preset.id) {
+            let (cfg, ()) = update_or_die(|cfg| {
+                if id == "all" {
+                    for preset in presets {
+                        if !cfg.targets.iter().any(|t| t.id == preset.id) {
+                            cfg.targets.push(preset);
+                        }
+                    }
+                } else {
+                    let preset = presets
+                        .into_iter()
+                        .find(|t| t.id == id)
+                        .unwrap_or_else(|| die(&format!("Unknown preset target id: {id}")));
+                    if let Some(existing) = cfg.targets.iter_mut().find(|t| t.id == preset.id) {
+                        *existing = preset;
+                    } else {
                         cfg.targets.push(preset);
                     }
                 }
-            } else {
-                let preset = presets
-                    .into_iter()
-                    .find(|t| t.id == id)
-                    .unwrap_or_else(|| die(&format!("Unknown preset target id: {id}")));
-                if let Some(existing) = cfg.targets.iter_mut().find(|t| t.id == preset.id) {
-                    *existing = preset;
-                } else {
-                    cfg.targets.push(preset);
-                }
-            }
-            save_or_die(&cfg);
+            });
             emit_config_result("preset_added", &cfg, json);
         }
         "add" => {
@@ -601,27 +593,27 @@ fn handle_target_cmd(args: &[String], json: bool) {
                 kind,
             };
 
-            let mut cfg = AppConfig::load();
-            if let Some(existing) = cfg.targets.iter_mut().find(|t| t.id == id) {
-                *existing = target;
-            } else {
-                cfg.targets.push(target);
-            }
-            save_or_die(&cfg);
+            let (cfg, ()) = update_or_die(|cfg| {
+                if let Some(existing) = cfg.targets.iter_mut().find(|t| t.id == id) {
+                    *existing = target;
+                } else {
+                    cfg.targets.push(target);
+                }
+            });
             emit_config_result("target_added", &cfg, json);
         }
         "enable" | "disable" => {
             let enable = action == "enable";
             let id = positional_arg(args, 1)
                 .unwrap_or_else(|| die(&format!("Usage: disk-monitor-cli config target {action} <id>")));
-            let mut cfg = AppConfig::load();
-            let target = cfg
-                .targets
-                .iter_mut()
-                .find(|t| t.id == id)
-                .unwrap_or_else(|| die(&format!("Target not found: {id}")));
-            target.enabled = enable;
-            save_or_die(&cfg);
+            let (cfg, ()) = update_or_die(|cfg| {
+                let target = cfg
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.id == id)
+                    .unwrap_or_else(|| die(&format!("Target not found: {id}")));
+                target.enabled = enable;
+            });
             emit_config_result(if enable { "target_enabled" } else { "target_disabled" }, &cfg, json);
         }
         "threshold" => {
@@ -635,26 +627,26 @@ fn handle_target_cmd(args: &[String], json: bool) {
             if gb <= 0.0 {
                 die("Threshold GB must be > 0");
             }
-            let mut cfg = AppConfig::load();
-            let target = cfg
-                .targets
-                .iter_mut()
-                .find(|t| t.id == id)
-                .unwrap_or_else(|| die(&format!("Target not found: {id}")));
-            target.threshold_gb = gb;
-            save_or_die(&cfg);
+            let (cfg, ()) = update_or_die(|cfg| {
+                let target = cfg
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.id == id)
+                    .unwrap_or_else(|| die(&format!("Target not found: {id}")));
+                target.threshold_gb = gb;
+            });
             emit_config_result("target_threshold_updated", &cfg, json);
         }
         "remove" => {
             let id = positional_arg(args, 1)
                 .unwrap_or_else(|| die("Usage: disk-monitor-cli config target remove <id>"));
-            let mut cfg = AppConfig::load();
-            let before = cfg.targets.len();
-            cfg.targets.retain(|t| t.id != id);
-            if cfg.targets.len() == before {
-                die(&format!("Target not found: {id}"));
-            }
-            save_or_die(&cfg);
+            let (cfg, ()) = update_or_die(|cfg| {
+                let before = cfg.targets.len();
+                cfg.targets.retain(|t| t.id != id);
+                if cfg.targets.len() == before {
+                    die(&format!("Target not found: {id}"));
+                }
+            });
             emit_config_result("target_removed", &cfg, json);
         }
         other => die(&format!(
@@ -679,6 +671,29 @@ fn emit_config_result(action: &str, cfg: &AppConfig, json: bool) {
             cfg.project_roots.len(),
             cfg.targets.len()
         );
+    }
+}
+
+/// Load the config for a read-only `config` or `notes` command. A file that does not parse
+/// stops the command with its error; a missing file is an empty config.
+fn load_or_die() -> AppConfig {
+    AppConfig::try_load_existing_from(&config_path())
+        .unwrap_or_else(|err| die(&format!("config.toml has an error; fix it first: {err}")))
+        .unwrap_or_default()
+}
+
+/// Change the config for a `config` or `notes` command: lock, load once, apply `edit`,
+/// save, unlock. Returns the saved config and the value of `edit`. Read all command
+/// input before this, so the lock is not held while waiting for it.
+fn update_or_die<T>(edit: impl FnOnce(&mut AppConfig) -> T) -> (AppConfig, T) {
+    match update_config_at(&config_path(), AppConfig::default, edit) {
+        Ok(update) => (update.config, update.value),
+        Err(ConfigUpdateError::Load(err)) => {
+            die(&format!("config.toml has an error; fix it first: {err}"))
+        }
+        Err(ConfigUpdateError::Save { error, .. }) => {
+            die(&format!("Failed to save config: {error}"))
+        }
     }
 }
 
@@ -1004,7 +1019,7 @@ fn handle_notes_cmd(args: &[String], json: bool) {
     let action = args.first().map(String::as_str).unwrap_or("list");
     match action {
         "list" | "ls" => {
-            let cfg = AppConfig::load();
+            let cfg = load_or_die();
             let subject = parse_subject(args, &cfg, false);
             let mut notes: Vec<&Note> = match &subject {
                 Some(s) => cfg.notes_for(s),
@@ -1025,9 +1040,6 @@ fn handle_notes_cmd(args: &[String], json: bool) {
             }
         }
         "add" => {
-            let mut cfg = AppConfig::load();
-            let subject = parse_subject(args, &cfg, true)
-                .unwrap_or_else(|| die("notes add needs --disk <mount> or --target <id>"));
             let kind = parse_kind(
                 &parse_string_flag(args, "--kind")
                     .unwrap_or_else(|| die("notes add needs --kind (decision, procedure, warning, history, info)")),
@@ -1039,14 +1051,16 @@ fn handle_notes_cmd(args: &[String], json: bool) {
             let body = read_body(args).unwrap_or_default();
             let author = parse_string_flag(args, "--author").unwrap_or_else(|| "cli".into());
             let pinned = has_flag(args, "--pinned");
-            let id = cfg.add_note(subject, kind, title, body, author, pinned);
-            save_or_die(&cfg);
+            let (cfg, id) = update_or_die(|cfg| {
+                let subject = parse_subject(args, cfg, true)
+                    .unwrap_or_else(|| die("notes add needs --disk <mount> or --target <id>"));
+                cfg.add_note(subject, kind, title, body, author, pinned)
+            });
             emit_note_result("note_added", cfg.notes.iter().find(|n| n.id == id), json);
         }
         "edit" => {
             let id = positional_arg(args, 1)
                 .unwrap_or_else(|| die("Usage: disk-monitor-cli notes edit <id> [--title ...]"));
-            let mut cfg = AppConfig::load();
             let kind = parse_string_flag(args, "--kind").map(|k| parse_kind(&k));
             let title = parse_string_flag(args, "--title");
             let body = read_body(args);
@@ -1055,36 +1069,37 @@ fn handle_notes_cmd(args: &[String], json: bool) {
             if kind.is_none() && title.is_none() && body.is_none() && author.is_none() && pinned.is_none() {
                 die("notes edit: nothing to change (use --kind, --title, --body, --body-file, --author, --pinned)");
             }
-            let note = cfg
-                .note_mut(&id)
-                .unwrap_or_else(|| die(&format!("Note not found: {id}")));
-            if let Some(k) = kind {
-                note.kind = k;
-            }
-            if let Some(t) = title {
-                note.title = t;
-            }
-            if let Some(b) = body {
-                note.body = b;
-            }
-            if let Some(a) = author {
-                note.author = a;
-            }
-            if let Some(p) = pinned {
-                note.pinned = p;
-            }
-            note.updated_at = Local::now();
-            save_or_die(&cfg);
+            let (cfg, ()) = update_or_die(|cfg| {
+                let note = cfg
+                    .note_mut(&id)
+                    .unwrap_or_else(|| die(&format!("Note not found: {id}")));
+                if let Some(k) = kind {
+                    note.kind = k;
+                }
+                if let Some(t) = title {
+                    note.title = t;
+                }
+                if let Some(b) = body {
+                    note.body = b;
+                }
+                if let Some(a) = author {
+                    note.author = a;
+                }
+                if let Some(p) = pinned {
+                    note.pinned = p;
+                }
+                note.updated_at = Local::now();
+            });
             emit_note_result("note_updated", cfg.notes.iter().find(|n| n.id == id), json);
         }
         "rm" | "remove" => {
             let id = positional_arg(args, 1)
                 .unwrap_or_else(|| die("Usage: disk-monitor-cli notes rm <id>"));
-            let mut cfg = AppConfig::load();
-            if !cfg.remove_note(&id) {
-                die(&format!("Note not found: {id}"));
-            }
-            save_or_die(&cfg);
+            update_or_die(|cfg| {
+                if !cfg.remove_note(&id) {
+                    die(&format!("Note not found: {id}"));
+                }
+            });
             if json {
                 println!("{}", serde_json::json!({ "action": "note_removed", "id": id }));
             } else {
@@ -1178,7 +1193,7 @@ fn emit_note_result(action: &str, note: Option<&Note>, json: bool) {
 fn handle_disk_cmd(args: &[String], json: bool) {
     let first = args.first().map(String::as_str).unwrap_or("list");
     if first == "list" {
-        let cfg = AppConfig::load();
+        let cfg = load_or_die();
         let disks = disk_monitor::scanner::scan_disks(&cfg);
         if json {
             let rows: Vec<_> = disks
@@ -1224,34 +1239,34 @@ fn handle_disk_cmd(args: &[String], json: bool) {
     if !(enable || disable || clear || warn.is_some() || critical.is_some()) {
         die("Usage: disk-monitor-cli config disk <mount> [--enable|--disable] [--warn <pct>] [--critical <pct>] [--clear-thresholds]");
     }
-    let mut cfg = AppConfig::load();
-    let (global_warn, global_critical) = (cfg.disk_warn_percent, cfg.disk_critical_percent);
-    {
-        let s = cfg.disk_settings_mut(&mount);
-        if enable {
-            s.enabled = true;
+    let (cfg, ()) = update_or_die(|cfg| {
+        let (global_warn, global_critical) = (cfg.disk_warn_percent, cfg.disk_critical_percent);
+        {
+            let s = cfg.disk_settings_mut(&mount);
+            if enable {
+                s.enabled = true;
+            }
+            if disable {
+                s.enabled = false;
+            }
+            if clear {
+                s.warn_percent = None;
+                s.critical_percent = None;
+            }
+            if warn.is_some() {
+                s.warn_percent = warn;
+            }
+            if critical.is_some() {
+                s.critical_percent = critical;
+            }
+            let w = s.warn_percent.unwrap_or(global_warn);
+            let c = s.critical_percent.unwrap_or(global_critical);
+            if w >= c {
+                die(&format!("Warning ({w}%) must be below critical ({c}%) for {mount}"));
+            }
         }
-        if disable {
-            s.enabled = false;
-        }
-        if clear {
-            s.warn_percent = None;
-            s.critical_percent = None;
-        }
-        if warn.is_some() {
-            s.warn_percent = warn;
-        }
-        if critical.is_some() {
-            s.critical_percent = critical;
-        }
-        let w = s.warn_percent.unwrap_or(global_warn);
-        let c = s.critical_percent.unwrap_or(global_critical);
-        if w >= c {
-            die(&format!("Warning ({w}%) must be below critical ({c}%) for {mount}"));
-        }
-    }
-    cfg.prune_disk_settings();
-    save_or_die(&cfg);
+        cfg.prune_disk_settings();
+    });
     let settings = cfg.disk_settings(&mount);
     if json {
         println!(
