@@ -28,6 +28,39 @@ pub const OK: u32 = 0x7ee0cb;
 
 pub const MONO: &str = "JetBrains Mono";
 
+// Size scale. Use these, not raw numbers, so the same kind of element has the same size.
+// Controls (buttons, switches, inputs, tabs) all use the kit's `.small()` size.
+
+/// Bylines and fine print.
+pub const TEXT_XS: f32 = 11.0;
+/// Secondary text: meta, descriptions, sizes.
+pub const TEXT_SM: f32 = 12.0;
+/// Primary text: names, titles, labels.
+pub const TEXT_MD: f32 = 13.0;
+
+/// Gaps between elements.
+pub const GAP_2XS: f32 = 2.0;
+pub const GAP_XS: f32 = 4.0;
+pub const GAP_SM: f32 = 6.0;
+pub const GAP_MD: f32 = 8.0;
+/// Between the cells of a row.
+pub const GAP_LG: f32 = 12.0;
+
+/// Side padding of rows, bands and bars.
+pub const PAD_X: f32 = 16.0;
+/// Top and bottom padding of list rows (disks, targets, alerts, forms).
+pub const ROW_PAD_Y: f32 = 10.0;
+/// Height of a single-line row: bands, nav items, settings rows.
+pub const ROW_H: f32 = 40.0;
+
+/// The state square at the start of a row, and the chevron column of target rows.
+pub const MARK: f32 = 8.0;
+pub const CHEVRON_W: f32 = 12.0;
+/// Indent that lines text up with a row title after its state square.
+pub const INDENT_MARK: f32 = MARK + GAP_LG;
+/// The same for target rows, which also have a chevron.
+pub const INDENT_CHEVRON: f32 = CHEVRON_W + GAP_LG + INDENT_MARK;
+
 const FONTS: &[&[u8]] = &[
     include_bytes!("../../assets/fonts/inter-400.ttf"),
     include_bytes!("../../assets/fonts/inter-500.ttf"),
