@@ -2,6 +2,26 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Identifies one version of the config file on disk (modification time and size), so a
+/// long-running process can tell when another process (the CLI, an agent) changed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigFingerprint {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl ConfigFingerprint {
+    /// Fingerprint of the file at `path`, or `None` if it does not exist or cannot be read.
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
 
 /// How a watch target locates files to measure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,8 +367,21 @@ impl AppConfig {
     }
 
     pub fn load_existing_from(path: &Path) -> Option<Self> {
-        let raw = fs::read_to_string(path).ok()?;
-        toml::from_str::<AppConfig>(&raw).ok()
+        Self::try_load_existing_from(path).ok().flatten()
+    }
+
+    /// Like [`Self::load_existing_from`], but tells a missing file (`Ok(None)`) apart from a
+    /// file that cannot be read or parsed (`Err`), so a running app can keep its current
+    /// settings and report the problem instead of falling back to an empty config.
+    pub fn try_load_existing_from(path: &Path) -> Result<Option<Self>, String> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("read {}: {err}", path.display())),
+        };
+        toml::from_str::<AppConfig>(&raw)
+            .map(Some)
+            .map_err(|err| format!("parse {}: {err}", path.display()))
     }
 
     /// Load config from disk, returning an empty unconfigured `AppConfig` if none exists.
@@ -373,7 +406,14 @@ impl AppConfig {
         }
         let serialized =
             toml::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
-        fs::write(path, serialized).map_err(|e| format!("write config: {e}"))
+        // Write to a sibling temp file and rename it into place, so a concurrent reader (the
+        // running app or the CLI) never sees a half-written config.
+        let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+        fs::write(&tmp, serialized).map_err(|e| format!("write config: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("replace config: {e}")
+        })
     }
 }
 
@@ -408,6 +448,55 @@ mod tests {
         let cfg = AppConfig::load_from(&missing);
         assert!(cfg.targets.is_empty());
         assert!(!missing.exists());
+    }
+
+    fn temp_config_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "disk-monitor-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn fingerprint_changes_when_file_is_rewritten() {
+        let path = temp_config_path("fingerprint");
+        assert!(ConfigFingerprint::of(&path).is_none());
+
+        AppConfig::default().save_to(&path).expect("save default");
+        let first = ConfigFingerprint::of(&path).expect("fingerprint after save");
+
+        let mut cfg = AppConfig::with_presets(false);
+        cfg.project_roots.push("/tmp/projects".into());
+        cfg.save_to(&path).expect("save presets");
+        let second = ConfigFingerprint::of(&path).expect("fingerprint after rewrite");
+        assert_ne!(first, second);
+        assert_eq!(second, ConfigFingerprint::of(&path).unwrap());
+
+        // No temp files are left next to the config.
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != "config.toml")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn try_load_distinguishes_missing_and_invalid() {
+        let path = temp_config_path("tryload");
+        assert!(matches!(AppConfig::try_load_existing_from(&path), Ok(None)));
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "this is = = not toml").unwrap();
+        assert!(AppConfig::try_load_existing_from(&path).is_err());
+
+        AppConfig::with_presets(false).save_to(&path).unwrap();
+        let loaded = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
+        assert!(!loaded.targets.is_empty());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

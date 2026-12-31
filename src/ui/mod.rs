@@ -3,7 +3,7 @@ pub mod harbor;
 use crate::alerts::AlertEngine;
 use crate::tray::TrayController;
 use disk_monitor::config::{
-    AppConfig, WatchKind, WatchTarget, config_path, default_watch_targets,
+    AppConfig, ConfigFingerprint, WatchKind, WatchTarget, config_path, default_watch_targets,
 };
 use disk_monitor::scanner::{
     DiskReport, ScanSnapshot, Severity, TargetReport, display_path, format_bytes,
@@ -39,6 +39,8 @@ pub struct SharedMonitor {
     pub tray: Option<Arc<TrayController>>,
     pub scan_trigger: Sender<()>,
     pub generation: Arc<AtomicU64>,
+    /// Version of `config.toml` that `config` was last loaded from or saved to.
+    pub config_fingerprint: Option<ConfigFingerprint>,
 }
 
 impl SharedMonitor {
@@ -55,7 +57,39 @@ impl SharedMonitor {
             Ok(()) => self.status_message = None,
             Err(err) => self.status_message = Some(format!("Config save failed: {err}")),
         }
+        self.config_fingerprint = ConfigFingerprint::of(&config_path());
         self.bump();
+    }
+
+    /// Reload `config.toml` if another process (the CLI, an agent) changed it since it was
+    /// last loaded or saved here. Returns true if the in-memory config was replaced.
+    ///
+    /// A file that cannot be read or parsed keeps the current settings and shows the error in
+    /// the window. A deleted file keeps the current settings.
+    pub fn reload_config_if_changed(&mut self) -> bool {
+        self.reload_config_from_if_changed(&config_path())
+    }
+
+    fn reload_config_from_if_changed(&mut self, path: &std::path::Path) -> bool {
+        let current = ConfigFingerprint::of(path);
+        if current == self.config_fingerprint {
+            return false;
+        }
+        self.config_fingerprint = current;
+        match AppConfig::try_load_existing_from(path) {
+            Ok(Some(cfg)) => {
+                self.config = cfg;
+                self.status_message = None;
+                self.bump();
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                self.status_message = Some(format!("Config not reloaded: {err}"));
+                self.bump();
+                false
+            }
+        }
     }
 }
 
@@ -117,6 +151,9 @@ impl DiskMonitorView {
         F: FnOnce(&mut AppConfig),
     {
         if let Ok(mut guard) = self.shared.lock() {
+            // Apply the edit on top of the newest file, so a change made by the CLI or an
+            // agent since the last reload is never overwritten by stale settings.
+            guard.reload_config_if_changed();
             f(&mut guard.config);
             guard.save_config();
             if trigger_rescan {
@@ -1291,4 +1328,63 @@ fn stepper_row(
     row()
         .child(label_cell(label))
         .child(stepper(value, dec_id.into(), inc_id.into(), on_dec, on_inc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn monitor(config: AppConfig, fingerprint: Option<ConfigFingerprint>) -> SharedMonitor {
+        let (scan_trigger, _rx) = std::sync::mpsc::channel();
+        SharedMonitor {
+            config,
+            snapshot: None,
+            scanning: false,
+            alerts: AlertEngine::new(),
+            status_message: None,
+            tray: None,
+            scan_trigger,
+            generation: Arc::new(AtomicU64::new(0)),
+            config_fingerprint: fingerprint,
+        }
+    }
+
+    #[test]
+    fn reload_picks_up_external_config_changes() {
+        let dir = std::env::temp_dir().join(format!("disk-monitor-reload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        // App starts unconfigured: no file yet.
+        let mut shared = monitor(AppConfig::default(), ConfigFingerprint::of(&path));
+        assert!(!shared.reload_config_from_if_changed(&path));
+
+        // The CLI writes a configuration.
+        let mut external = AppConfig::with_presets(false);
+        external.project_roots = vec!["/tmp/projects".into()];
+        external.save_to(&path).unwrap();
+        assert!(shared.reload_config_from_if_changed(&path));
+        assert_eq!(shared.config.project_roots, vec!["/tmp/projects".to_string()]);
+        assert!(!shared.config.targets.is_empty());
+        assert!(shared.generation.load(Ordering::Relaxed) > 0);
+
+        // Unchanged file: no reload.
+        assert!(!shared.reload_config_from_if_changed(&path));
+
+        // A broken file keeps the current settings and reports the error.
+        fs::write(&path, "not = = toml").unwrap();
+        assert!(!shared.reload_config_from_if_changed(&path));
+        assert_eq!(shared.config.project_roots, vec!["/tmp/projects".to_string()]);
+        assert!(shared.status_message.as_deref().unwrap_or("").contains("Config not reloaded"));
+
+        // Fixing the file reloads it and clears the error.
+        external.project_roots.push("/tmp/more".into());
+        external.save_to(&path).unwrap();
+        assert!(shared.reload_config_from_if_changed(&path));
+        assert_eq!(shared.config.project_roots.len(), 2);
+        assert!(shared.status_message.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
