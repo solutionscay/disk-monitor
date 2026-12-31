@@ -26,6 +26,51 @@ use disk_monitor::scanner::Severity;
 use ksni::blocking::TrayMethods;
 use std::sync::mpsc::Sender;
 
+macro_rules! tray_pngs {
+    ($state:literal) => {
+        [
+            include_bytes!(concat!("../../assets/icons/png/tray-", $state, "-16.png")).as_slice(),
+            include_bytes!(concat!("../../assets/icons/png/tray-", $state, "-22.png")).as_slice(),
+            include_bytes!(concat!("../../assets/icons/png/tray-", $state, "-24.png")).as_slice(),
+            include_bytes!(concat!("../../assets/icons/png/tray-", $state, "-32.png")).as_slice(),
+            include_bytes!(concat!("../../assets/icons/png/tray-", $state, "-48.png")).as_slice(),
+        ]
+    };
+}
+
+/// The tray icon for a severity, at every size, in the ARGB32 (big-endian) format of the
+/// StatusNotifierItem protocol. Decoded once.
+fn tray_icons(severity: Severity) -> Vec<ksni::Icon> {
+    use std::sync::LazyLock;
+    fn decode(pngs: [&[u8]; 5]) -> Vec<ksni::Icon> {
+        pngs.iter()
+            .filter_map(|png| image::load_from_memory_with_format(png, image::ImageFormat::Png).ok())
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let (width, height) = rgba.dimensions();
+                let data = rgba
+                    .pixels()
+                    .flat_map(|p| [p[3], p[0], p[1], p[2]])
+                    .collect();
+                ksni::Icon {
+                    width: width as i32,
+                    height: height as i32,
+                    data,
+                }
+            })
+            .collect()
+    }
+    static OK: LazyLock<Vec<ksni::Icon>> = LazyLock::new(|| decode(tray_pngs!("ok")));
+    static WARNING: LazyLock<Vec<ksni::Icon>> = LazyLock::new(|| decode(tray_pngs!("warning")));
+    static CRITICAL: LazyLock<Vec<ksni::Icon>> =
+        LazyLock::new(|| decode(tray_pngs!("critical")));
+    match severity {
+        Severity::Ok => OK.clone(),
+        Severity::Warning => WARNING.clone(),
+        Severity::Critical => CRITICAL.clone(),
+    }
+}
+
 struct DiskMonitorTray {
     tx: Sender<TrayCommand>,
     status_line: String,
@@ -41,12 +86,14 @@ impl ksni::Tray for DiskMonitorTray {
         format!("Disk Monitor — {}", self.status_line)
     }
 
+    // An empty icon name makes the tray host draw `icon_pixmap`: our own gauge icon, with
+    // the arc color and fill showing the severity.
     fn icon_name(&self) -> String {
-        match self.severity {
-            Severity::Ok => "drive-harddisk".to_string(),
-            Severity::Warning => "dialog-warning".to_string(),
-            Severity::Critical => "dialog-error".to_string(),
-        }
+        String::new()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        tray_icons(self.severity)
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {

@@ -19,21 +19,12 @@ The app draws with Vulkan. If Vulkan is not available, it uses OpenGL ES through
 
 ```bash
 cargo install --path . --locked
+scripts/install-linux-desktop.sh --autostart
 ```
 
-This command puts `disk-monitor` and `disk-monitor-cli` in `~/.cargo/bin`. Do the command again after each `git pull` to update.
+The first command puts `disk-monitor` and `disk-monitor-cli` in `~/.cargo/bin`. Do it again after each `git pull` to update.
 
-## Start at login
-
-Create `~/.config/autostart/disk-monitor.desktop`:
-
-```ini
-[Desktop Entry]
-Type=Application
-Name=Disk Monitor
-Exec=sh -c '"$HOME/.cargo/bin/disk-monitor" --background'
-X-GNOME-Autostart-enabled=true
-```
+The script installs the app icon and a `.desktop` file in `~/.local/share`. Then the app is in the application menu, and the window shows the icon. With `--autostart`, the script also adds `~/.config/autostart/disk-monitor.desktop`, and the app starts in the tray at login. The `.desktop` files use the full path of the `disk-monitor` that is first on your `PATH`.
 
 ## Tray icon
 

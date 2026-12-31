@@ -1304,6 +1304,7 @@ dependencies = [
  "chrono",
  "directories",
  "gpui-kit",
+ "image",
  "ksni",
  "notify-rust",
  "objc2 0.6.5",
