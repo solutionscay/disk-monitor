@@ -28,7 +28,7 @@ It runs on Linux and macOS. A command-line tool, `disk-monitor-cli`, uses the sa
   - In your project folders: Rust `target/`, `node_modules/`, web build caches (`.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`) and Python environments (`.venv`, `venv`, `__pycache__`, `.pytest_cache`).
   - Global caches: Cargo, Rustup, npm, pnpm, Yarn, Bun, pip, uv, Poetry, Go, Gradle, Maven, Docker, Podman (on macOS also the OrbStack, Docker Desktop and Colima VM disks), Hugging Face, Ollama and the Trash. `~/.cache` is available, but it is off by default.
   - Your own folders and folder-name patterns.
-- Notes: You can attach notes to a disk or a target. A note can record a decision, a cleanup procedure, a warning or the result of a cleanup. The app and the CLI show the notes next to the data. In the window, open a row and use **Add note** or **Edit**. A dialog opens, where you can change the note, pin it or delete it.
+- Notes: You can attach notes to a disk or a target. A note can record a decision, a cleanup procedure, a warning or the result of a cleanup. The app and the CLI show the notes next to the data. In the window, open a row and use **Add note** or **Edit**. A dialog opens, where you can change the note, pin it or delete it. A row shows its standing notes in full (pinned notes, and every kind except history) and the 3 newest history entries. **Show all** opens the **Notes** page, where you can search all notes and filter them by kind and by disk or target. History is never pruned.
 - Unreadable folders: If the scanner cannot read a folder, the app shows the folder and the reason. It does not count the folder as 0 bytes.
 - Background mode: When you close the window, the scanner continues to run. The menu bar item (macOS) or the tray icon (Linux) shows the status and opens the window again. The alert history is in the **Alerts** tab.
 - Notifications: disks send a desktop notification at the warning and critical percentages that you set. Targets notify too, unless you turn off "Notify about watch targets, not only disks" in Settings, or run `disk-monitor-cli config set --target-notifications false`. Then only disks notify and set the tray icon. Targets are still measured, colored and listed in the Alerts tab.
@@ -77,6 +77,8 @@ For another agent, copy or link the `skills/disk-monitor` folder into its skills
 | --- | --- | --- |
 | Linux | `~/.config/disk-monitor/config.toml` | `~/.cache/disk-monitor/latest.json` |
 | macOS | `~/Library/Application Support/com.solutionscay.disk-monitor/config.toml` | `~/Library/Caches/com.solutionscay.disk-monitor/latest.json` |
+
+Notes are in `notes.toml`, in the same folder as `config.toml`. A settings change does not write `notes.toml`. Older versions kept notes in `config.toml`. The first load moves them to `notes.toml` one time.
 
 You can change the settings in three ways:
 

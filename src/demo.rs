@@ -119,6 +119,25 @@ pub fn config() -> AppConfig {
         ("Cleaned 5 projects, reclaimed 10.8 GB", "", 124),
         ("Cleaned all target/ folders, reclaimed 31.2 GB", "Before the OS upgrade. Everything rebuilt.", 140),
     ];
+    // A year of weekly runs before that, so the Notes page pages its history.
+    let older: Vec<(String, i64)> = (0..40)
+        .map(|i| {
+            let projects = 2 + (i * 7) % 6;
+            let gb = 3.0 + ((i * 13) % 17) as f64 * 1.1;
+            (format!("Cleaned {projects} projects, reclaimed {gb:.1} GB"), 147 + i * 7)
+        })
+        .collect();
+    for (title, days) in &older {
+        note(
+            NoteSubject::target("rust-target"),
+            NoteKind::History,
+            title,
+            "",
+            "agent:sc-disk-cleanup",
+            false,
+            *days,
+        );
+    }
     for (title, body, days) in rust_history {
         note(
             NoteSubject::target("rust-target"),

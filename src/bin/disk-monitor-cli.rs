@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local};
 use disk_monitor::config::{
     AppConfig, ConfigUpdateError, Note, NoteKind, NoteSubject, WatchKind, WatchTarget, config_path,
-    default_watch_targets, detect_default_project_roots, lock_config_file, normalize_mount,
+    default_watch_targets, detect_default_project_roots, lock_config_file, normalize_mount, notes_label, notes_path,
     update_config_at,
 };
 use disk_monitor::scanner::{
@@ -83,7 +83,112 @@ struct CliDisk<'a> {
     critical_percent: Option<u8>,
     /// True when neither percentage is set: the disk never alerts.
     no_limit: bool,
-    notes: Vec<&'a Note>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notes: Option<Vec<NoteOut<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<HistorySummary<'a>>,
+}
+
+/// A note as the JSON output gives it: the stored fields and the derived `standing`.
+#[derive(Serialize)]
+struct NoteOut<'a> {
+    #[serde(flatten)]
+    note: &'a Note,
+    /// Pinned, or any kind but history: it stays true until someone changes it.
+    standing: bool,
+}
+
+impl<'a> From<&'a Note> for NoteOut<'a> {
+    fn from(note: &'a Note) -> Self {
+        NoteOut {
+            note,
+            standing: note.is_standing(),
+        }
+    }
+}
+
+fn notes_out<'a>(notes: impl IntoIterator<Item = &'a Note>) -> Vec<NoteOut<'a>> {
+    notes.into_iter().map(NoteOut::from).collect()
+}
+
+/// How many history notes a disk or target has, and the newest one.
+#[derive(Serialize)]
+struct HistorySummary<'a> {
+    count: usize,
+    latest: Option<NoteOut<'a>>,
+}
+
+/// A history summary for one disk or target, in lists that mix them.
+#[derive(Serialize)]
+struct SubjectHistory<'a> {
+    #[serde(flatten)]
+    subject: &'a NoteSubject,
+    count: usize,
+    latest: NoteOut<'a>,
+}
+
+/// What `scan`, `latest`, `targets` and `config disk list` embed: `--notes standing`
+/// (default), `all` or `none`.
+#[derive(Clone, Copy, PartialEq)]
+enum NotesEmbed {
+    Standing,
+    All,
+    None,
+}
+
+fn parse_notes_embed(args: &[String]) -> NotesEmbed {
+    match parse_string_flag(args, "--notes").as_deref() {
+        None | Some("standing") => NotesEmbed::Standing,
+        Some("all") => NotesEmbed::All,
+        Some("none") => NotesEmbed::None,
+        Some(other) => die(&format!("Unknown --notes value: {other} (expected standing, all, none)")),
+    }
+}
+
+/// The notes and history summary embedded for one disk or target.
+fn embed_notes<'a>(
+    config: &'a AppConfig,
+    subject: &NoteSubject,
+    mode: NotesEmbed,
+) -> (Option<Vec<NoteOut<'a>>>, Option<HistorySummary<'a>>) {
+    if mode == NotesEmbed::None {
+        return (None, None);
+    }
+    let history = config.history_for(subject);
+    let notes = if mode == NotesEmbed::All {
+        config.notes_for(subject)
+    } else {
+        config.standing_notes_for(subject)
+    };
+    (
+        Some(notes_out(notes)),
+        Some(HistorySummary {
+            count: history.len(),
+            latest: history.first().map(|n| NoteOut::from(*n)),
+        }),
+    )
+}
+
+/// One summary per disk or target with history among `notes`, newest first.
+fn history_summaries<'a>(notes: &[&'a Note]) -> Vec<SubjectHistory<'a>> {
+    let mut out: Vec<SubjectHistory<'a>> = Vec::new();
+    for n in notes.iter().filter(|n| !n.is_standing()) {
+        match out.iter_mut().find(|h| h.subject == &n.subject) {
+            Some(h) => {
+                h.count += 1;
+                if n.created_at > h.latest.note.created_at {
+                    h.latest = NoteOut::from(*n);
+                }
+            }
+            None => out.push(SubjectHistory {
+                subject: &n.subject,
+                count: 1,
+                latest: NoteOut::from(*n),
+            }),
+        }
+    }
+    out.sort_by(|a, b| b.latest.note.created_at.cmp(&a.latest.note.created_at));
+    out
 }
 
 #[derive(Serialize)]
@@ -104,7 +209,10 @@ struct CliTarget<'a> {
     hits: Vec<CliHit>,
     unreadable_count: usize,
     unreadable: Vec<CliIssue>,
-    notes: Vec<&'a Note>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notes: Option<Vec<NoteOut<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<HistorySummary<'a>>,
 }
 
 #[derive(Serialize)]
@@ -155,7 +263,8 @@ fn main() {
             }
             let (source, snapshot) = snapshot_for(subcmd == "latest", &config, limit);
             if json {
-                emit_snapshot_json(source, configured, &snapshot, &config, alerts_only, include_disabled);
+                let embed = parse_notes_embed(&args);
+                emit_snapshot_json(source, configured, &snapshot, &config, alerts_only, include_disabled, embed);
             } else {
                 print_text_report(source, configured, &snapshot, &config, alerts_only, include_disabled);
             }
@@ -164,7 +273,7 @@ fn main() {
             let configured = AppConfig::is_configured();
             let config = AppConfig::load();
             if json {
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "configured": configured,
                     "config_path": config_path().display().to_string(),
                     "latest_snapshot_path": latest_snapshot_path().display().to_string(),
@@ -173,8 +282,20 @@ fn main() {
                     "project_roots": config.project_roots,
                     "targets": targets_json(&config.targets),
                     "disks": config.disks,
-                    "notes": config.notes,
                 });
+                let all: Vec<&Note> = config.notes.iter().collect();
+                match parse_notes_embed(&args) {
+                    NotesEmbed::None => {}
+                    embed => {
+                        let notes: Vec<&Note> = if embed == NotesEmbed::All {
+                            all.clone()
+                        } else {
+                            all.iter().copied().filter(|n| n.is_standing()).collect()
+                        };
+                        payload["notes"] = serde_json::json!(notes_out(notes));
+                        payload["history"] = serde_json::json!(history_summaries(&all));
+                    }
+                }
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
@@ -323,10 +444,12 @@ fn handle_config_cmd(args: &[String], json: bool) {
             let path = config_path();
             {
                 let _lock = lock_config_file(&path);
-                if path.exists()
-                    && let Err(e) = fs::remove_file(&path)
-                {
-                    die(&format!("Failed to remove {}: {e}", path.display()));
+                for file in [path.clone(), notes_path(&path)] {
+                    if file.exists()
+                        && let Err(e) = fs::remove_file(&file)
+                    {
+                        die(&format!("Failed to remove {}: {e}", file.display()));
+                    }
                 }
             }
             if json {
@@ -855,13 +978,16 @@ fn emit_snapshot_json(
     config: &AppConfig,
     alerts_only: bool,
     include_disabled: bool,
+    embed: NotesEmbed,
 ) {
     let now = Local::now();
     let disks: Vec<CliDisk> = snapshot
         .disks
         .iter()
         .filter(|d| !alerts_only || d.severity != Severity::Ok)
-        .map(|d| CliDisk {
+        .map(|d| {
+            let (notes, history) = embed_notes(config, &NoteSubject::disk(&d.mount_point), embed);
+            CliDisk {
             name: d.name.clone(),
             mount_point: d.mount_point.clone(),
             file_system: d.file_system.clone(),
@@ -877,8 +1003,9 @@ fn emit_snapshot_json(
             warn_percent: d.warn_percent,
             critical_percent: d.critical_percent,
             no_limit: d.warn_percent.is_none() && d.critical_percent.is_none(),
-            notes: config.notes_for(&NoteSubject::disk(&d.mount_point)),
-        })
+            notes,
+            history,
+        }})
         .collect();
 
     let targets: Vec<CliTarget> = snapshot
@@ -886,7 +1013,9 @@ fn emit_snapshot_json(
         .iter()
         .filter(|t| include_disabled || t.enabled)
         .filter(|t| !alerts_only || t.severity != Severity::Ok)
-        .map(|t| CliTarget {
+        .map(|t| {
+            let (notes, history) = embed_notes(config, &NoteSubject::target(&t.id), embed);
+            CliTarget {
             id: t.id.clone(),
             name: t.name.clone(),
             category: t.category.clone(),
@@ -917,8 +1046,9 @@ fn emit_snapshot_json(
                 .collect(),
             unreadable_count: t.unreadable_count,
             unreadable: t.unreadable.iter().map(CliIssue::from).collect(),
-            notes: config.notes_for(&NoteSubject::target(&t.id)),
-        })
+            notes,
+            history,
+        }})
         .collect();
 
     let over_threshold_target_ids: Vec<String> = snapshot
@@ -997,7 +1127,11 @@ fn print_text_report(
     include_disabled: bool,
 ) {
     let now = Local::now();
-    let note_count = |subject: &NoteSubject| config.notes.iter().filter(|n| &n.subject == subject).count();
+    let note_count = |subject: &NoteSubject| {
+        let standing = config.notes.iter().filter(|n| &n.subject == subject && n.is_standing()).count();
+        let all = config.notes.iter().filter(|n| &n.subject == subject).count();
+        (standing, all - standing)
+    };
     println!(
         "Disk Monitor ({}) — scanned {} ({} ms) | alerts: {} | watched total: {}{}",
         source,
@@ -1114,11 +1248,12 @@ fn print_text_report(
     }
 }
 
-fn note_suffix(count: usize) -> String {
-    match count {
-        0 => String::new(),
-        1 => "  [1 note]".to_string(),
-        n => format!("  [{n} notes]"),
+fn note_suffix((standing, history): (usize, usize)) -> String {
+    let label = notes_label(standing, history);
+    if label.is_empty() {
+        label
+    } else {
+        format!("  [{label}]")
     }
 }
 
@@ -1132,24 +1267,7 @@ fn handle_notes_cmd(args: &[String], json: bool) {
     match action {
         "list" | "ls" => {
             let cfg = load_or_die();
-            let subject = parse_subject(args, &cfg, false);
-            let mut notes: Vec<&Note> = match &subject {
-                Some(s) => cfg.notes_for(s),
-                None => cfg.notes.iter().collect(),
-            };
-            if let Some(kind) = parse_string_flag(args, "--kind") {
-                let kind = parse_kind(&kind);
-                notes.retain(|n| n.kind == kind);
-            }
-            if json {
-                println!("{}", serde_json::to_string_pretty(&notes).unwrap());
-            } else if notes.is_empty() {
-                println!("(no notes)");
-            } else {
-                for n in notes {
-                    print_note(n);
-                }
-            }
+            list_notes(&cfg, args, json);
         }
         "add" => {
             let kind = parse_kind(
@@ -1224,6 +1342,108 @@ fn handle_notes_cmd(args: &[String], json: bool) {
     }
 }
 
+/// `notes list`. By default: the standing notes, and one history summary per disk or
+/// target. `--history <N|all>` adds the newest N history entries of each; `--kind` and
+/// `--all` list every matching note. `--since`, `--search` and `--author` filter all of it.
+fn list_notes(cfg: &AppConfig, args: &[String], json: bool) {
+    let subject = parse_subject(args, cfg, false);
+    let kind = parse_string_flag(args, "--kind").map(|k| parse_kind(&k));
+    let all = has_flag(args, "--all");
+    let history_n = match parse_string_flag(args, "--history").as_deref() {
+        None => 0,
+        Some("all") => usize::MAX,
+        Some(n) => n
+            .parse::<usize>()
+            .unwrap_or_else(|_| die(&format!("--history needs a number or all, not {n}"))),
+    };
+    let since = parse_string_flag(args, "--since").map(|s| parse_since(&s));
+    let search = parse_string_flag(args, "--search").map(|s| s.to_lowercase());
+    let author = parse_string_flag(args, "--author").map(|s| s.to_lowercase());
+
+    let mut pool: Vec<&Note> = match &subject {
+        Some(s) => cfg.notes_for(s),
+        None => cfg.notes.iter().collect(),
+    };
+    pool.retain(|n| {
+        kind.is_none_or(|k| n.kind == k)
+            && since.is_none_or(|t| n.updated_at >= t)
+            && author.as_ref().is_none_or(|a| n.author.to_lowercase().contains(a))
+            && search.as_ref().is_none_or(|q| {
+                n.title.to_lowercase().contains(q) || n.body.to_lowercase().contains(q)
+            })
+    });
+
+    let mut listed: Vec<&Note> = if all || kind.is_some() {
+        pool.clone()
+    } else {
+        pool.iter().copied().filter(|n| n.is_standing()).collect()
+    };
+    if !all && kind.is_none() && history_n > 0 {
+        let mut history: Vec<&Note> = pool.iter().copied().filter(|n| !n.is_standing()).collect();
+        history.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let mut per_subject: Vec<(&NoteSubject, usize)> = Vec::new();
+        for n in history {
+            let seen = match per_subject.iter_mut().find(|(s, _)| *s == &n.subject) {
+                Some((_, c)) => c,
+                None => {
+                    per_subject.push((&n.subject, 0));
+                    &mut per_subject.last_mut().unwrap().1
+                }
+            };
+            if *seen < history_n {
+                *seen += 1;
+                listed.push(n);
+            }
+        }
+    }
+    let summaries = history_summaries(&pool);
+
+    if json {
+        print_json(&serde_json::json!({
+            "notes": notes_out(listed),
+            "history": summaries,
+        }));
+        return;
+    }
+    if listed.is_empty() && summaries.is_empty() {
+        println!("(no notes)");
+        return;
+    }
+    for n in &listed {
+        print_note(n);
+    }
+    if !summaries.is_empty() && !all && kind.is_none() {
+        println!("\nHISTORY");
+        for h in &summaries {
+            let flag = match h.subject {
+                NoteSubject::Disk(m) => format!("--disk {m}"),
+                NoteSubject::Target(id) => format!("--target {id}"),
+            };
+            println!(
+                "  {}: {} entr{}, newest {} \"{}\"  (notes list {flag} --history 5)",
+                h.subject.label(),
+                h.count,
+                if h.count == 1 { "y" } else { "ies" },
+                h.latest.note.created_at.format("%Y-%m-%d"),
+                h.latest.note.title,
+            );
+        }
+    }
+}
+
+/// `--since 2026-12-01` or `--since 30d` (days back from now).
+fn parse_since(raw: &str) -> DateTime<Local> {
+    let raw = raw.trim();
+    if let Some(days) = raw.strip_suffix('d').and_then(|d| d.parse::<i64>().ok()) {
+        return Local::now() - chrono::Duration::days(days);
+    }
+    chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|d| d.and_local_timezone(Local).earliest())
+        .unwrap_or_else(|| die(&format!("--since needs YYYY-MM-DD or <N>d, not {raw}")))
+}
+
 /// `--disk <mount>` or `--target <id>`. With `require_known`, the target must exist.
 fn parse_subject(args: &[String], cfg: &AppConfig, require_known: bool) -> Option<NoteSubject> {
     let disk = parse_string_flag(args, "--disk");
@@ -1292,7 +1512,7 @@ fn emit_note_result(action: &str, note: Option<&Note>, json: bool) {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "action": action, "note": note }))
+            serde_json::to_string_pretty(&serde_json::json!({ "action": action, "note": NoteOut::from(note) }))
                 .unwrap()
         );
     } else {
@@ -1311,6 +1531,12 @@ fn handle_disk_cmd(args: &[String], json: bool) {
             let rows: Vec<_> = disks
                 .iter()
                 .map(|d| {
+                    let subject = NoteSubject::disk(&d.mount_point);
+                    let h = cfg.history_for(&subject);
+                    let history = serde_json::json!({
+                        "count": h.len(),
+                        "latest": h.first().map(|n| NoteOut::from(*n)),
+                    });
                     serde_json::json!({
                         "mount_point": d.mount_point,
                         "watched": d.watched,
@@ -1318,7 +1544,8 @@ fn handle_disk_cmd(args: &[String], json: bool) {
                         "critical_percent": d.critical_percent,
                         "no_limit": d.warn_percent.is_none() && d.critical_percent.is_none(),
                         "used_percent": (d.used_percent * 10.0).round() / 10.0,
-                        "notes": cfg.notes_for(&NoteSubject::disk(&d.mount_point)),
+                        "notes": notes_out(cfg.standing_notes_for(&subject)),
+                        "history": history,
                     })
                 })
                 .collect();
@@ -1332,7 +1559,10 @@ fn handle_disk_cmd(args: &[String], json: bool) {
                     if d.watched { "watched" } else { "OFF    " },
                     disk_limit_text(d.warn_percent, d.critical_percent),
                     d.used_percent,
-                    note_suffix(cfg.notes_for(&NoteSubject::disk(&d.mount_point)).len())
+                    note_suffix({
+                        let subject = NoteSubject::disk(&d.mount_point);
+                        (cfg.standing_notes_for(&subject).len(), cfg.history_for(&subject).len())
+                    })
                 );
             }
         }
@@ -1428,16 +1658,31 @@ fn print_notes_help() {
 
 Notes record decisions (why a disk watch is off, why a target is disabled),
 procedures (how to clean a target safely), warnings, and history (what was
-done). They are stored in config.toml, shown in the app, and included in
-`scan --json`, `latest --json` and `targets --json`.
+done). They are stored in notes.toml next to config.toml and shown in the app.
+
+Standing notes are the pinned notes and every kind but history; they stay true
+until someone changes them. History is a log and is never pruned. By default,
+`notes list` gives the standing notes and one summary per disk or target with
+history (count and newest entry). `scan`, `latest` and `targets --json` embed the
+same: standing notes in `notes`, and `history: {{count, latest}}`.
 
 USAGE:
-  disk-monitor-cli notes list [--disk <mount> | --target <id>] [--kind <kind>] [--json]
+  disk-monitor-cli notes list [--disk <mount> | --target <id>] [--kind <kind>]
+                              [--history <N|all>] [--since <YYYY-MM-DD|Nd>]
+                              [--search <text>] [--author <who>] [--all] [--json]
   disk-monitor-cli notes add (--disk <mount> | --target <id>) --kind <kind> --title <text>
                              [--body <text> | --body-file <path|->] [--author <who>] [--pinned] [--json]
   disk-monitor-cli notes edit <id> [--kind <kind>] [--title <text>] [--body <text> | --body-file <path|->]
                               [--author <who>] [--pinned <true|false>] [--json]
   disk-monitor-cli notes rm <id> [--json]
+
+LIST OPTIONS:
+  --history <N|all>  Also list the newest N history entries of each disk or target
+  --kind <kind>      List every note of this kind (--kind history: the full log)
+  --since <date>     Only notes changed on or after YYYY-MM-DD, or in the last N days (30d)
+  --search <text>    Only notes with this text in the title or body
+  --author <who>     Only notes by this author (part of the name is enough)
+  --all              List every note, history included
 
 KINDS: decision, procedure, warning, history, info
 AUTHOR: e.g. user, agent:sc-disk-cleanup (default: cli)"
@@ -1471,6 +1716,8 @@ OPTIONS:
   --alerts-only      Include only disks/targets currently at warning or critical
   --all              Include disabled watch targets in output
   --limit <N>        Limit individual matched paths returned per target (default: all)
+  --notes <mode>     JSON: standing (default: standing notes and a history summary),
+                     all (every note) or none
   --docker-refresh   scan: ask the Docker daemon for its size now (can take many
                      seconds), instead of the size the app measured last
   -h, --help         Show this help"

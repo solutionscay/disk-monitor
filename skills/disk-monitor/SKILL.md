@@ -93,6 +93,8 @@ Ask before each write. Show the user what you are about to set.
    disk-monitor-cli notes list --json
    ```
 
+   This gives the standing notes (pinned notes, and every kind except `history`) in full. For history, it gives only one summary for each disk and target: `count` and the `latest` entry. Do not read the full history on a normal run.
+
 2. Read the usage:
 
    ```bash
@@ -106,7 +108,14 @@ Ask before each write. Show the user what you are about to set.
 
 ## Cleanup
 
-1. Read the notes for each disk and target you plan to touch.
+1. Read the notes for each disk and target you plan to touch, and its recent history only:
+
+   ```bash
+   disk-monitor-cli notes list --target <id> --history 5 --json
+   disk-monitor-cli notes list --disk <mount> --history 5 --json
+   ```
+
+   Read older history only if you need it, for example `--since 180d` or `--search <text>`.
 2. Propose a plan: exact paths or commands, size, and what it costs to rebuild or download again.
 3. Get explicit confirmation. A request to "clean up" is not approval of your plan.
 4. Delete only what the user approved. Disk Monitor cannot delete; you do it.
@@ -129,12 +138,13 @@ Ask before each write. Show the user what you are about to set.
 
 ## Notes
 
-Kinds: `decision` (why it is set this way), `procedure` (how to clean it safely), `warning` (what to be careful about), `history` (what was done), `info`. Attach each note to one `--target <id>` or `--disk <mount>`. Use `--pinned` for what the next run must see. Set `--author agent:<your-name>`.
+Kinds: `decision` (why it is set this way), `procedure` (how to clean it safely), `warning` (what to be careful about), `history` (what was done), `info`. History is never pruned. The default reads show only a summary of it. `scan`, `latest` and `targets --json` embed the standing notes and `"history": {count, latest}` for each disk and target. Attach each note to one `--target <id>` or `--disk <mount>`. Use `--pinned` for what the next run must see. Set `--author agent:<your-name>`.
 
 ```bash
 disk-monitor-cli notes add --target <id> --kind history --title "<text>" --body "<text>" --author agent:<your-name> --json
 disk-monitor-cli notes add --disk <mount> --kind decision --title "<text>" --author agent:<your-name> --pinned --json
-disk-monitor-cli notes list --target <id> --json
+disk-monitor-cli notes list --target <id> --history 5 --json
+disk-monitor-cli notes list --kind history --since 90d --json
 disk-monitor-cli notes edit <note-id> --pinned false --json
 ```
 
@@ -159,5 +169,7 @@ Do not run `config init --force` or `config reset` unless the user asks. Both di
 | --- | --- | --- |
 | Linux | `~/.config/disk-monitor/config.toml` | `~/.cache/disk-monitor/latest.json` |
 | macOS | `~/Library/Application Support/com.solutionscay.disk-monitor/config.toml` | `~/Library/Caches/com.solutionscay.disk-monitor/latest.json` |
+
+Notes are in `notes.toml`, in the same folder as `config.toml`. Do not edit either file.
 
 On Linux, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` move these files.
