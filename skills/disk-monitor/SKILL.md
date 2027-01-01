@@ -117,6 +117,8 @@ Ask before each write. Show the user what you are about to set.
    disk-monitor-cli scan --json
    ```
 
+   On macOS the `containers` size is the VM disk (OrbStack, Docker Desktop, Colima, Podman machine). It does not shrink immediately after `docker system prune`, so do not report the prune as failed from this number alone. See the documentation of that tool for how it returns space. Never delete the VM disk files.
+
    For a current Docker size on Linux (can take many seconds):
 
    ```bash

@@ -399,6 +399,30 @@ pub fn detect_default_project_roots() -> Vec<String> {
     found
 }
 
+/// Paths of the `containers` preset. On macOS, Docker runs in a VM, and the VM disk is the
+/// measurement. The disk images are sparse files; the scanner counts their allocated size.
+/// Podman machine disks (`~/.local/share/containers/podman/machine`) are inside the first
+/// path: do not list them again, or they count two times.
+fn containers_paths(macos: bool) -> Vec<String> {
+    let mut paths = vec!["~/.local/share/containers", "/var/lib/docker"];
+    if macos {
+        paths.extend([
+            "~/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data",
+            "~/Library/Containers/com.docker.docker/Data",
+            "~/.colima",
+        ]);
+    }
+    paths.into_iter().map(String::from).collect()
+}
+
+fn containers_description(macos: bool) -> &'static str {
+    if macos {
+        "Container VM disks, images, and volumes. A VM disk does not shrink right after a prune"
+    } else {
+        "Container images, layers, and volumes"
+    }
+}
+
 /// Preloaded common developer cleanup targets (caches, toolchains, build artifacts).
 pub fn default_watch_targets() -> Vec<WatchTarget> {
     vec![
@@ -547,15 +571,12 @@ pub fn default_watch_targets() -> Vec<WatchTarget> {
             id: "containers".into(),
             name: "Docker / Podman Storage".into(),
             category: "Containers & VMs".into(),
-            description: "Container images, layers, and volumes".into(),
+            description: containers_description(cfg!(target_os = "macos")).into(),
             enabled: true,
             threshold_gb: None,
             builtin: true,
             kind: WatchKind::Paths {
-                paths: vec![
-                    "~/.local/share/containers".into(),
-                    "/var/lib/docker".into(),
-                ],
+                paths: containers_paths(cfg!(target_os = "macos")),
             },
         },
         WatchTarget {
@@ -954,6 +975,29 @@ paths = ["/var/lib/docker"]
         let back: AppConfig = toml::from_str(&unset).unwrap();
         assert_eq!(back.disk_warn_percent, None);
         assert!(back.targets.iter().all(|t| t.threshold_gb.is_none()));
+    }
+
+    #[test]
+    fn containers_preset_paths_per_platform() {
+        let linux = containers_paths(false);
+        assert_eq!(linux, ["~/.local/share/containers", "/var/lib/docker"]);
+
+        let mac = containers_paths(true);
+        for path in [
+            "~/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data",
+            "~/Library/Containers/com.docker.docker/Data",
+            "~/.colima",
+        ] {
+            assert!(mac.iter().any(|p| p == path), "{path}");
+        }
+        // No path inside another one: that would count it two times.
+        for a in &mac {
+            assert!(!mac.iter().any(|b| a != b && Path::new(a).starts_with(b)), "{a}");
+        }
+
+        let preset = default_watch_targets().into_iter().find(|t| t.id == "containers").unwrap();
+        let WatchKind::Paths { paths } = preset.kind else { panic!("paths preset") };
+        assert_eq!(paths, containers_paths(cfg!(target_os = "macos")));
     }
 
     #[test]
