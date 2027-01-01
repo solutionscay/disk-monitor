@@ -63,8 +63,9 @@ USAGE:
 OPTIONS:
   -b, --background   Start without a window (menu bar on macOS, tray on Linux)
   --demo             Show made-up data; scan nothing, read and write no files
-  --tab <tab>        Start on overview, targets, alerts or settings
-  --expand <ids>     Open rows at start: target ids and disk:<mount>, comma-separated
+  --tab <tab>        Start on overview, targets, alerts, notes or settings
+  --expand <ids>     Open rows at start: target ids and disk:<mount>, comma-separated.
+                     With --tab notes, the first id filters the Notes page
   --compose <id>     Open the note dialog to add a note to a target id or disk:<mount>
   --size <WxH>       Window size in pixels (default 780x660)"
         );

@@ -3,7 +3,7 @@ pub mod harbor;
 pub use crate::monitor::SharedMonitor;
 use disk_monitor::config::{
     AppConfig, Note, NoteKind, NoteSubject, WatchKind, WatchTarget,
-    config_path,
+    config_path, notes_label,
 };
 use disk_monitor::scanner::{
     BYTES_PER_GIB, DiskReport, ScanIssue, ScanSnapshot, Severity, TargetReport, display_path, format_bytes,
@@ -14,7 +14,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     dialog::{Dialog, DialogFooter},
     h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     switch::Switch,
     tab::{Tab, TabBar},
@@ -23,7 +23,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Focusable as _,
-    AnyElement, App, Context, Div, Entity, FontWeight, IntoElement, Render, SharedString, Window,
+    AnyElement, App, Context, Div, Entity, FontWeight, IntoElement, Render, SharedString,
+    Subscription, Window,
     div, prelude::*, px, relative,
 };
 use harbor::*;
@@ -57,6 +58,7 @@ pub fn set_initial_view(tab: Option<&str>, expand: Option<&str>, compose: Option
         "overview" => Some(ActiveTab::Overview),
         "targets" => Some(ActiveTab::Targets),
         "alerts" => Some(ActiveTab::Alerts),
+        "notes" => Some(ActiveTab::Notes),
         "settings" => Some(ActiveTab::Settings),
         _ => None,
     });
@@ -80,8 +82,14 @@ enum ActiveTab {
     Overview,
     Targets,
     Alerts,
+    Notes,
     Settings,
 }
+
+/// Entries of history shown in an open row before "Show all".
+const HISTORY_IN_ROW: usize = 3;
+/// History entries the Notes page adds per "Show more".
+const HISTORY_PAGE: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NewTargetMode {
@@ -116,7 +124,15 @@ pub struct DiskMonitorView {
     new_target_threshold_gb: Option<f64>,
     form_feedback: Option<String>,
     /// Notes per subject, for the row badges. Built once per config version.
-    note_counts: Option<(Arc<AppConfig>, HashMap<NoteSubject, usize>)>,
+    /// (standing, history) per subject.
+    note_counts: Option<(Arc<AppConfig>, HashMap<NoteSubject, (usize, usize)>)>,
+    /// Filters of the Notes page.
+    notes_subject: Option<NoteSubject>,
+    notes_kind: Option<NoteKind>,
+    notes_search: Entity<InputState>,
+    /// History entries the Notes page shows; "Show 50 more" raises it, a filter resets it.
+    notes_history_shown: usize,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DiskMonitorView {
@@ -138,7 +154,21 @@ impl DiskMonitorView {
             TextareaState::new(window, cx).placeholder("Details (optional). Markdown is fine.")
         });
 
+        let notes_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search title, text, author")
+        });
+        let subscriptions = vec![cx.subscribe(&notes_search, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.notes_history_shown = HISTORY_PAGE;
+                cx.notify();
+            }
+        })];
+
         let initial = INITIAL_VIEW.get().cloned().unwrap_or_default();
+        // `--tab notes --expand <id>` opens the Notes page on that subject.
+        let notes_subject = (initial.tab == Some(ActiveTab::Notes))
+            .then(|| initial.expand.first().map(|s| parse_subject_ref(s)))
+            .flatten();
         let mut expanded_targets = HashSet::new();
         let mut expanded_disks = HashSet::new();
         for id in initial.expand.iter().cloned().chain(initial.compose.clone()) {
@@ -163,6 +193,11 @@ impl DiskMonitorView {
             new_target_threshold_gb: None,
             form_feedback: None,
             note_counts: None,
+            notes_subject,
+            notes_kind: None,
+            notes_search,
+            notes_history_shown: HISTORY_PAGE,
+            _subscriptions: subscriptions,
         };
         if let Some(subject) = initial.compose.as_deref().map(parse_subject_ref) {
             let demo = view.shared.lock().map(|g| g.demo).unwrap_or(false);
@@ -513,19 +548,27 @@ impl DiskMonitorView {
         }
         let mut counts = HashMap::new();
         for note in &config.notes {
-            *counts.entry(note.subject.clone()).or_insert(0) += 1;
+            let entry = counts.entry(note.subject.clone()).or_insert((0, 0));
+            if note.is_standing() {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
         }
         self.note_counts = Some((config.clone(), counts));
     }
 
-    fn note_count(&self, subject: &NoteSubject) -> usize {
+    /// (standing, history) notes on one subject.
+    fn note_count(&self, subject: &NoteSubject) -> (usize, usize) {
         self.note_counts
             .as_ref()
             .and_then(|(_, counts)| counts.get(subject).copied())
-            .unwrap_or(0)
+            .unwrap_or((0, 0))
     }
 
-    /// Notes on one disk or target. Edit and Add note open the note dialog.
+    /// Notes on one disk or target. Standing notes (pinned, and every kind but history)
+    /// show in full. History shows its newest entries as one line each; "Show all" opens
+    /// the Notes page on this subject. Edit and Add note open the note dialog.
     fn render_notes_panel(
         &self,
         subject: &NoteSubject,
@@ -534,10 +577,16 @@ impl DiskMonitorView {
     ) -> AnyElement {
         // Only open rows get here: sort the borrowed notes for this subject.
         let notes: Vec<&Note> = config.notes_for(subject);
-        let key = match subject {
-            NoteSubject::Disk(m) => format!("disk-{m}"),
-            NoteSubject::Target(id) => format!("target-{id}"),
-        };
+        let (standing, mut history): (Vec<&Note>, Vec<&Note>) =
+            notes.into_iter().partition(|n| n.is_standing());
+        history.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let key = subject_key(subject);
+
+        let mut counts = notes_label(standing.len(), history.len());
+        if counts.is_empty() {
+            counts = "No notes".to_string();
+        }
+
         let mut panel = v_flex().pt(px(GAP_SM)).gap(px(GAP_SM)).child(
             h_flex()
                 .items_center()
@@ -546,11 +595,7 @@ impl DiskMonitorView {
                     div()
                         .text_size(px(TEXT_SM))
                         .text_color(c(TEXT_3))
-                        .child(match notes.len() {
-                            0 => "No notes".to_string(),
-                            1 => "1 note".to_string(),
-                            n => format!("{n} notes"),
-                        }),
+                        .child(counts),
                 )
                 .child({
                     let subject = subject.clone();
@@ -565,10 +610,346 @@ impl DiskMonitorView {
                 }),
         );
 
-        for note in notes {
+        for note in standing {
             panel = panel.child(self.render_note(note, cx));
         }
+
+        if !history.is_empty() {
+            let shown = history.len().min(HISTORY_IN_ROW);
+            let mut log = v_flex()
+                .pl(px(GAP_LG))
+                .border_l_2()
+                .border_color(c(RULE_STRONG))
+                .child(
+                    h_flex()
+                        .h(px(24.0))
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_XS))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_3))
+                                .child(if history.len() > shown {
+                                    format!("History · latest {shown} of {}", history.len())
+                                } else {
+                                    "History".to_string()
+                                }),
+                        )
+                        .child({
+                            let subject = subject.clone();
+                            Button::new(SharedString::from(format!("all-notes-{key}")))
+                                .small()
+                                .ghost()
+                                .label(format!("Show all {}", history.len()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.notes_subject = Some(subject.clone());
+                                    this.notes_kind = None;
+                                    this.notes_history_shown = HISTORY_PAGE;
+                                    this.tab = ActiveTab::Notes;
+                                    cx.notify();
+                                }))
+                        }),
+                );
+            for note in history.into_iter().take(shown) {
+                log = log.child(self.render_history_line(note, None, false, cx));
+            }
+            panel = panel.child(log);
+        }
         panel.into_any_element()
+    }
+
+    /// One history entry on one line: date, title, author. `subject` names the disk or
+    /// target when the list mixes subjects. A click opens the note.
+    fn render_history_line(
+        &self,
+        note: &Note,
+        subject: Option<String>,
+        detail: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let edit_id = note.id.clone();
+        h_flex()
+            .id(SharedString::from(format!("hist-{}", note.id)))
+            .min_h(px(24.0))
+            .py(px(GAP_2XS))
+            .items_start()
+            .gap(px(GAP_LG))
+            .cursor_pointer()
+            .hover(|s| s.bg(hover()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let note = this.shared.lock().ok().and_then(|g| {
+                    g.config.notes.iter().find(|n| n.id == edit_id).cloned()
+                });
+                if let Some(note) = note {
+                    this.open_note_form(note.subject.clone(), Some(note), window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .w(px(52.0))
+                    .flex_none()
+                    .font_family(MONO)
+                    .text_size(px(TEXT_SM))
+                    .text_color(c(TEXT_3))
+                    .child(note.created_at.format("%b %d").to_string()),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(TEXT_SM))
+                            .text_color(c(TEXT_2))
+                            .child(note.title.clone()),
+                    )
+                    .when(detail && !note.body.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_size(px(TEXT_XS))
+                                .text_color(c(TEXT_DIM))
+                                .child(note.body.lines().next().unwrap_or_default().to_string()),
+                        )
+                    }),
+            )
+            .when_some(subject, |d, s| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(TEXT_XS))
+                        .text_color(c(TEXT_3))
+                        .child(s),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(TEXT_XS))
+                    .text_color(c(TEXT_DIM))
+                    .child(short_author(&note.author)),
+            )
+            .into_any_element()
+    }
+
+    /// Every note in one place: filter by disk or target, kind and text. Standing notes
+    /// first, grouped by subject; then history as a timeline by month, newest first.
+    fn render_notes_page(&self, config: &AppConfig, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.notes_search.read(cx).value().trim().to_lowercase();
+        let keep = |n: &&Note| {
+            self.notes_subject.as_ref().is_none_or(|s| &n.subject == s)
+                && self.notes_kind.is_none_or(|k| n.kind == k)
+                && (query.is_empty()
+                    || n.title.to_lowercase().contains(&query)
+                    || n.body.to_lowercase().contains(&query)
+                    || n.author.to_lowercase().contains(&query)
+                    || subject_name(config, &n.subject).to_lowercase().contains(&query))
+        };
+        let mut notes: Vec<&Note> = config.notes.iter().filter(keep).collect();
+        notes.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        let (standing, mut history): (Vec<&Note>, Vec<&Note>) =
+            notes.into_iter().partition(|n| n.is_standing());
+        history.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+
+        let kinds: [Option<NoteKind>; 6] = [
+            None,
+            Some(NoteKind::Decision),
+            Some(NoteKind::Procedure),
+            Some(NoteKind::Warning),
+            Some(NoteKind::History),
+            Some(NoteKind::Info),
+        ];
+        let kind_ix = kinds.iter().position(|k| *k == self.notes_kind).unwrap_or(0);
+
+        let filters = v_flex()
+            .gap(px(GAP_MD))
+            .px(px(PAD_X))
+            .py(px(ROW_PAD_Y))
+            .border_b_1()
+            .border_color(c(RULE))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(GAP_LG))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.notes_search).small().cleanable(true)),
+                    )
+                    .child(
+                        TabBar::new("notes-kind")
+                            .segmented()
+                            .small()
+                            .selected_index(kind_ix)
+                            .on_click(cx.listener(move |this, idx: &usize, _, cx| {
+                                this.notes_kind = kinds.get(*idx).copied().flatten();
+                                this.notes_history_shown = HISTORY_PAGE;
+                                cx.notify();
+                            }))
+                            .children(kinds.iter().map(|k| {
+                                Tab::new().label(match k {
+                                    None => "All",
+                                    Some(NoteKind::Decision) => "Decision",
+                                    Some(NoteKind::Procedure) => "Procedure",
+                                    Some(NoteKind::Warning) => "Warning",
+                                    Some(NoteKind::History) => "History",
+                                    Some(NoteKind::Info) => "Info",
+                                })
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(GAP_MD))
+                    .text_size(px(TEXT_SM))
+                    .text_color(c(TEXT_3))
+                    .child("On")
+                    .child(match &self.notes_subject {
+                        None => div()
+                            .text_color(c(TEXT_2))
+                            .child("all disks and targets")
+                            .into_any_element(),
+                        Some(s) => Button::new("notes-subject-clear")
+                            .small()
+                            .outline()
+                            .label(subject_name(config, s))
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notes_subject = None;
+                                this.notes_history_shown = HISTORY_PAGE;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    }),
+            );
+
+        let mut page = v_flex()
+            .child(band_with(
+                "Notes",
+                meta({
+                    let standing = config.notes.iter().filter(|n| n.is_standing()).count();
+                    notes_label(standing, config.notes.len() - standing)
+                }),
+            ))
+            .child(filters);
+
+        if standing.is_empty() && history.is_empty() {
+            return page
+                .child(empty("No notes match", "Clear a filter or change the search."))
+                .into_any_element();
+        }
+
+        if !standing.is_empty() {
+            page = page.child(band_with(
+                "Standing",
+                meta("Pinned notes, decisions, procedures, warnings, info"),
+            ));
+            // Group by subject, in the order the first note of each appears.
+            let mut order: Vec<&NoteSubject> = Vec::new();
+            for n in &standing {
+                if !order.contains(&&n.subject) {
+                    order.push(&n.subject);
+                }
+            }
+            for subject in order {
+                let mut group = v_flex()
+                    .gap(px(GAP_SM))
+                    .px(px(PAD_X))
+                    .py(px(ROW_PAD_Y))
+                    .border_b_1()
+                    .border_color(c(RULE))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .text_color(c(TEXT_3))
+                            .child(subject_name(config, subject)),
+                    );
+                for n in standing.iter().filter(|n| &n.subject == subject) {
+                    group = group.child(self.render_note(n, cx));
+                }
+                page = page.child(group);
+            }
+        }
+
+        if !history.is_empty() {
+            page = page.child(band_with(
+                "History",
+                meta(format!("{} entries · newest first", history.len())),
+            ));
+            let mixed = self.notes_subject.is_none();
+            let total = history.len();
+            let mut month = String::new();
+            let mut block: Option<Div> = None;
+            for n in history.into_iter().take(self.notes_history_shown) {
+                let m = n.created_at.format("%B %Y").to_string();
+                if m != month {
+                    if let Some(b) = block.take() {
+                        page = page.child(b);
+                    }
+                    month = m.clone();
+                    block = Some(
+                        v_flex()
+                            .px(px(PAD_X))
+                            .py(px(GAP_MD))
+                            .border_b_1()
+                            .border_color(c(RULE))
+                            .child(
+                                div()
+                                    .pb(px(GAP_XS))
+                                    .text_size(px(TEXT_XS))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_3))
+                                    .child(m),
+                            ),
+                    );
+                }
+                let line = self.render_history_line(
+                    n,
+                    mixed.then(|| subject_name(config, &n.subject)),
+                    true,
+                    cx,
+                );
+                block = block.map(|b| b.child(line));
+            }
+            if let Some(b) = block {
+                page = page.child(b);
+            }
+            if total > self.notes_history_shown {
+                let more = (total - self.notes_history_shown).min(HISTORY_PAGE);
+                page = page.child(
+                    h_flex()
+                        .h(px(ROW_H))
+                        .items_center()
+                        .justify_between()
+                        .px(px(PAD_X))
+                        .border_b_1()
+                        .border_color(c(RULE))
+                        .child(meta(format!(
+                            "{} of {total} shown",
+                            self.notes_history_shown
+                        )))
+                        .child(
+                            Button::new("notes-history-more")
+                                .small()
+                                .ghost()
+                                .label(format!("Show {more} more"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notes_history_shown += HISTORY_PAGE;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
+        page.into_any_element()
     }
 
     fn render_note(&self, note: &Note, cx: &mut Context<Self>) -> AnyElement {
@@ -875,7 +1256,7 @@ impl DiskMonitorView {
 
     /// The page list, as Skiff's Settings draws it: 40px rows on rules, a
     /// count at the right, and a 2px bar at the current page.
-    fn render_nav(&self, counts: [String; 4], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav(&self, counts: [String; 5], cx: &mut Context<Self>) -> impl IntoElement {
         let now = self.tab;
         let tab = |tab: ActiveTab, count: String, cx: &mut Context<Self>| {
             let on = tab == now;
@@ -918,7 +1299,7 @@ impl DiskMonitorView {
                     cx.notify();
                 }))
         };
-        let [overview, targets, alerts, settings] = counts;
+        let [overview, targets, alerts, notes, settings] = counts;
 
         v_flex()
             .w(px(184.0))
@@ -931,6 +1312,7 @@ impl DiskMonitorView {
             .child(tab(ActiveTab::Overview, overview, cx))
             .child(tab(ActiveTab::Targets, targets, cx))
             .child(tab(ActiveTab::Alerts, alerts, cx))
+            .child(tab(ActiveTab::Notes, notes, cx))
             .child(band("App"))
             .child(tab(ActiveTab::Settings, settings, cx))
     }
@@ -1074,7 +1456,7 @@ impl DiskMonitorView {
                             .when_some(state_words(target.severity), |d, (w, tint)| {
                                 d.child(div().text_size(px(TEXT_SM)).text_color(c(tint)).child(w))
                             })
-                            .when(note_count > 0, |d| d.child(note_badge(note_count)))
+                            .when(note_count != (0, 0), |d| d.child(note_badge(note_count)))
                             .when(target.enabled && target.unreadable_count > 0, |d| {
                                 d.child(
                                     div()
@@ -1703,6 +2085,7 @@ impl Render for DiskMonitorView {
             } else {
                 String::new()
             },
+            config.notes.len().to_string(),
             String::new(),
         ];
 
@@ -1710,6 +2093,7 @@ impl Render for DiskMonitorView {
             ActiveTab::Overview => self.render_overview(snapshot.as_deref(), &config, cx),
             ActiveTab::Targets => self.render_targets(snapshot.as_deref(), &config, cx),
             ActiveTab::Alerts => self.render_alerts(alert_count, cx),
+            ActiveTab::Notes => self.render_notes_page(&config, cx),
             ActiveTab::Settings => self.render_settings(&config, cx),
         };
 
@@ -1842,6 +2226,7 @@ impl ActiveTab {
             Self::Overview => "Overview",
             Self::Targets => "Targets",
             Self::Alerts => "Alerts",
+            Self::Notes => "Notes",
             Self::Settings => "Settings",
         }
     }
@@ -1990,20 +2375,43 @@ fn note_tint(kind: NoteKind) -> u32 {
     }
 }
 
-fn note_badge(count: usize) -> Div {
+/// Key for element ids.
+fn subject_key(subject: &NoteSubject) -> String {
+    match subject {
+        NoteSubject::Disk(m) => format!("disk-{m}"),
+        NoteSubject::Target(id) => format!("target-{id}"),
+    }
+}
+
+/// A disk by mount point, a target by its name.
+fn subject_name(config: &AppConfig, subject: &NoteSubject) -> String {
+    match subject {
+        NoteSubject::Disk(m) => format!("Disk {m}"),
+        NoteSubject::Target(id) => config
+            .targets
+            .iter()
+            .find(|t| &t.id == id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| id.clone()),
+    }
+}
+
+/// `agent:sc-disk-cleanup` reads as `sc-disk-cleanup` in a narrow column.
+fn short_author(author: &str) -> String {
+    author.strip_prefix("agent:").unwrap_or(author).to_string()
+}
+
+/// "1 note · 14 in history" in a row header.
+fn note_badge((standing, history): (usize, usize)) -> Div {
     div()
         .flex_none()
         .text_size(px(TEXT_SM))
         .text_color(c(TEXT_3))
-        .child(if count == 1 {
-            "1 note".to_string()
-        } else {
-            format!("{count} notes")
-        })
+        .child(notes_label(standing, history))
 }
 
 /// The always-visible part of a disk row; `reason` explains a disk whose watch is off.
-fn render_disk_summary(disk: &DiskReport, note_count: usize, reason: Option<String>) -> Div {
+fn render_disk_summary(disk: &DiskReport, note_count: (usize, usize), reason: Option<String>) -> Div {
     let detail = if disk.name.is_empty() {
         disk.file_system.clone()
     } else {
@@ -2048,7 +2456,7 @@ fn render_disk_summary(disk: &DiskReport, note_count: usize, reason: Option<Stri
                         d.child(div().text_size(px(TEXT_SM)).text_color(c(TEXT_DIM)).child("No limit set"))
                     },
                 )
-                .when(note_count > 0, |d| d.child(note_badge(note_count)))
+                .when(note_count != (0, 0), |d| d.child(note_badge(note_count)))
                 .child(
                     div()
                         .flex_none()

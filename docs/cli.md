@@ -53,9 +53,27 @@ A disk with its watch off stays in the list, but it does not send alerts.
 
 ## Notes
 
-The CLI keeps notes in `config.toml`. The app shows them on each row. `scan --json`, `latest --json` and `targets --json` include the notes of each disk and target. The next person or agent sees the decisions next to the data.
+Notes are kept in `notes.toml`, next to `config.toml`. The app shows them on each row and on the **Notes** page. The next person or agent sees the decisions next to the data.
 
 Each note has one of these kinds: `decision`, `procedure`, `warning`, `history`, `info`.
+
+A note is **standing** if it is pinned, or if its kind is not `history`. Standing notes stay true until someone changes them. History notes are a log. Agents add one after each cleanup, so the log grows. Disk Monitor never prunes it. To keep reads short, the default output gives only a summary of history:
+
+- `notes list` gives all standing notes, and one summary for each disk or target that has history: the number of entries and the newest entry.
+- `scan --json`, `latest --json` and `targets --json` give the standing notes in `notes`, and `"history": {"count": N, "latest": {...}}` for each disk and target. (`targets --json` gives one list of all notes, with a `history` summary for each subject.)
+- Each note in JSON has a derived field, `"standing": true|false`.
+
+To get more:
+
+| Option | Effect |
+| --- | --- |
+| `notes list --history <N\|all>` | Also list the newest N history entries of each disk or target. |
+| `notes list --kind history` | The full history log. Add `--disk` or `--target` to get the log of one subject. |
+| `notes list --all` | Every note. |
+| `notes list --since <YYYY-MM-DD\|30d>` | Only notes changed on or after that date, or in the last N days. |
+| `notes list --search <text>` | Only notes with the text in the title or body. |
+| `notes list --author <who>` | Only notes by that author. Part of the name is enough. |
+| `scan/latest/targets --json --notes all` | Embed every note. `--notes none` embeds no notes. |
 
 ```bash
 # Record the reason that a disk is not watched.
@@ -70,7 +88,9 @@ disk-monitor-cli notes add --target rust-target --kind procedure \
 disk-monitor-cli notes add --target rust-target --kind history \
   --title "Cleaned 9 projects, got back 22.4 GB" --author agent:cleanup
 
-disk-monitor-cli notes list --target rust-target --json
+disk-monitor-cli notes list --json                                  # standing notes and history summaries
+disk-monitor-cli notes list --target rust-target --history 5 --json # plus the 5 newest cleanups
+disk-monitor-cli notes list --kind history --since 90d --search docker
 disk-monitor-cli notes edit <id> --pinned false
 disk-monitor-cli notes rm <id>
 ```

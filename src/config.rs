@@ -5,23 +5,41 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Identifies one version of the config file on disk (modification time and size), so a
-/// long-running process can tell when another process (the CLI, an agent) changed it.
+/// Identifies one version of the config on disk (modification time and size of
+/// `config.toml` and of `notes.toml` next to it), so a long-running process can tell when
+/// another process (the CLI, an agent) changed the settings or the notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfigFingerprint {
     modified: Option<SystemTime>,
     len: u64,
+    notes: Option<(Option<SystemTime>, u64)>,
 }
 
 impl ConfigFingerprint {
-    /// Fingerprint of the file at `path`, or `None` if it does not exist or cannot be read.
+    /// Fingerprint of the config at `path`, or `None` if it does not exist or cannot be read.
     pub fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
+        let notes = fs::metadata(notes_path(path))
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
         Some(Self {
             modified: meta.modified().ok(),
             len: meta.len(),
+            notes,
         })
     }
+}
+
+/// The notes file that belongs to the config at `config`: `notes.toml` in the same folder.
+pub fn notes_path(config: &Path) -> PathBuf {
+    config.with_file_name("notes.toml")
+}
+
+/// The contents of `notes.toml`.
+#[derive(Debug, Default, Deserialize)]
+struct NotesFile {
+    #[serde(default)]
+    notes: Vec<Note>,
 }
 
 /// How a watch target locates files to measure.
@@ -79,7 +97,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub disks: Vec<DiskSettings>,
     /// Structured notes on disks and targets: decisions, procedures, warnings, history.
-    #[serde(default)]
+    /// Kept in `notes.toml`, never written to `config.toml`. Read from `config.toml` only
+    /// to move notes from older versions into `notes.toml`.
+    #[serde(default, skip_serializing)]
     pub notes: Vec<Note>,
 }
 
@@ -171,6 +191,20 @@ impl NoteSubject {
     }
 }
 
+/// "1 note · 14 in history": standing notes, then history entries. Empty when both are 0.
+pub fn notes_label(standing: usize, history: usize) -> String {
+    let mut parts = Vec::new();
+    match standing {
+        0 => {}
+        1 => parts.push("1 note".to_string()),
+        n => parts.push(format!("{n} notes")),
+    }
+    if history > 0 {
+        parts.push(format!("{history} in history"));
+    }
+    parts.join(" · ")
+}
+
 /// Trim whitespace and trailing slashes (but keep `/`).
 pub fn normalize_mount(mount_point: &str) -> String {
     let trimmed = mount_point.trim();
@@ -201,6 +235,14 @@ pub struct Note {
     /// Pinned notes are listed first.
     #[serde(default)]
     pub pinned: bool,
+}
+
+impl Note {
+    /// A standing note stays true until someone changes it: every pinned note and every
+    /// kind but `history`. History notes are a log; they are read on demand.
+    pub fn is_standing(&self) -> bool {
+        self.pinned || self.kind != NoteKind::History
+    }
 }
 
 impl AppConfig {
@@ -272,6 +314,24 @@ impl AppConfig {
                 .cmp(&a.pinned)
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
+        notes
+    }
+
+    /// Standing notes on one subject: pinned first, then newest first.
+    pub fn standing_notes_for(&self, subject: &NoteSubject) -> Vec<&Note> {
+        let mut notes = self.notes_for(subject);
+        notes.retain(|n| n.is_standing());
+        notes
+    }
+
+    /// History notes on one subject, newest first.
+    pub fn history_for(&self, subject: &NoteSubject) -> Vec<&Note> {
+        let mut notes: Vec<&Note> = self
+            .notes
+            .iter()
+            .filter(|n| &n.subject == subject && !n.is_standing())
+            .collect();
+        notes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         notes
     }
 
@@ -689,13 +749,25 @@ pub fn update_config_at<T>(
     edit: impl FnOnce(&mut AppConfig) -> T,
 ) -> Result<ConfigUpdate<T>, ConfigUpdateError> {
     let _lock = lock_config_file(path);
-    let mut config = match AppConfig::try_load_existing_from(path) {
-        Ok(Some(config)) => config,
-        Ok(None) => if_missing(),
+    let (mut config, existed) = match AppConfig::load_locked(path) {
+        Ok(Some(config)) => (config, true),
+        Ok(None) => (if_missing(), false),
         Err(err) => return Err(ConfigUpdateError::Load(err)),
     };
+    let settings_before = config.settings_toml().ok();
+    let notes_before = config.notes.clone();
     let value = edit(&mut config);
-    if let Err(error) = config.save_to(path) {
+    // Write only the file that changed: a settings change never rewrites the notes.
+    let settings_changed = !existed || config.settings_toml().ok() != settings_before;
+    let notes_changed = !existed || config.notes != notes_before;
+    let mut result = Ok(());
+    if settings_changed {
+        result = config.save_settings_to(path);
+    }
+    if result.is_ok() && notes_changed {
+        result = config.save_notes_to(path);
+    }
+    if let Err(error) = result {
         return Err(ConfigUpdateError::Save { config, error });
     }
     Ok(ConfigUpdate {
@@ -752,15 +824,68 @@ impl AppConfig {
     /// Like [`Self::load_existing_from`], but tells a missing file (`Ok(None)`) apart from a
     /// file that cannot be read or parsed (`Err`), so a running app can keep its current
     /// settings and report the problem instead of falling back to an empty config.
+    ///
+    /// Notes come from `notes.toml`. Notes still in `config.toml` (from an older version)
+    /// move to `notes.toml` here, once, under the config lock.
     pub fn try_load_existing_from(path: &Path) -> Result<Option<Self>, String> {
+        match Self::read_files(path)? {
+            Some((_, true)) => {
+                let _lock = lock_config_file(path);
+                Self::load_locked(path)
+            }
+            other => Ok(other.map(|(cfg, _)| cfg)),
+        }
+    }
+
+    /// Load while the caller holds the config lock, and finish a notes move if one is due.
+    fn load_locked(path: &Path) -> Result<Option<Self>, String> {
+        match Self::read_files(path)? {
+            Some((cfg, true)) => {
+                // Notes first: if the second write fails, the notes are in both files and
+                // the next load merges them again without loss.
+                cfg.save_notes_to(path)?;
+                cfg.save_settings_to(path)?;
+                Ok(Some(cfg))
+            }
+            other => Ok(other.map(|(cfg, _)| cfg)),
+        }
+    }
+
+    /// Read `config.toml` and `notes.toml`. The flag is true when `config.toml` still holds
+    /// notes; those are merged into the result (by id, the newer edit wins).
+    fn read_files(path: &Path) -> Result<Option<(Self, bool)>, String> {
         let raw = match fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(format!("read {}: {err}", path.display())),
         };
-        toml::from_str::<AppConfig>(&raw)
-            .map(Some)
-            .map_err(|err| format!("parse {}: {err}", path.display()))
+        let mut cfg = toml::from_str::<AppConfig>(&raw)
+            .map_err(|err| format!("parse {}: {err}", path.display()))?;
+        let inline = std::mem::take(&mut cfg.notes);
+        let npath = notes_path(path);
+        cfg.notes = match fs::read_to_string(&npath) {
+            Ok(raw) => {
+                toml::from_str::<NotesFile>(&raw)
+                    .map_err(|err| format!("parse {}: {err}", npath.display()))?
+                    .notes
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(format!("read {}: {err}", npath.display())),
+        };
+        let migrate = !inline.is_empty();
+        for note in inline {
+            match cfg.notes.iter_mut().find(|n| n.id == note.id) {
+                Some(n) if n.updated_at >= note.updated_at => {}
+                Some(n) => *n = note,
+                None => cfg.notes.push(note),
+            }
+        }
+        Ok(Some((cfg, migrate)))
+    }
+
+    /// The settings as `config.toml` holds them (no notes).
+    fn settings_toml(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))
     }
 
     /// Load config from disk, returning an empty unconfigured `AppConfig` if none exists.
@@ -779,21 +904,41 @@ impl AppConfig {
         self.save_to(&path)
     }
 
+    /// Save the settings to `path` and the notes to `notes.toml` next to it.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
-        }
-        let serialized =
-            toml::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
-        // Write to a sibling temp file and rename it into place, so a concurrent reader (the
-        // running app or the CLI) never sees a half-written config.
-        let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
-        fs::write(&tmp, serialized).map_err(|e| format!("write config: {e}"))?;
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("replace config: {e}")
-        })
+        self.save_settings_to(path)?;
+        self.save_notes_to(path)
     }
+
+    /// Save only `config.toml`.
+    fn save_settings_to(&self, path: &Path) -> Result<(), String> {
+        write_atomic(path, &self.settings_toml()?)
+    }
+
+    /// Save only the notes, to `notes.toml` next to the config at `path`.
+    fn save_notes_to(&self, path: &Path) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            notes: &'a [Note],
+        }
+        let serialized = toml::to_string_pretty(&Out { notes: &self.notes })
+            .map_err(|e| format!("serialize notes: {e}"))?;
+        write_atomic(&notes_path(path), &serialized)
+    }
+}
+
+/// Write to a sibling temp file and rename it into place, so a concurrent reader (the
+/// running app or the CLI) never sees a half-written file.
+fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+    }
+    let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+    fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", path.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("replace {}: {e}", path.display())
+    })
 }
 
 #[cfg(test)]
@@ -857,7 +1002,7 @@ mod tests {
         let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name() != "config.toml")
+            .filter(|e| e.file_name() != "config.toml" && e.file_name() != "notes.toml")
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -900,11 +1045,15 @@ mod tests {
             false,
         );
 
-        let encoded = toml::to_string_pretty(&cfg).expect("serialize");
-        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize");
+        let path = temp_config_path("notes-roundtrip");
+        cfg.save_to(&path).expect("save");
+        let settings = fs::read_to_string(&path).unwrap();
+        let notes = fs::read_to_string(notes_path(&path)).unwrap();
+        assert!(!settings.contains("[[notes]]"), "{settings}");
+        assert!(notes.contains("disk = \"/Volumes/Backup\""), "{notes}");
+        let decoded = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
         assert_eq!(decoded.notes, cfg.notes);
         assert_eq!(decoded.disks, cfg.disks);
-        assert!(encoded.contains("disk = \"/Volumes/Backup\""), "{encoded}");
 
         assert!(!decoded.disk_settings("/Volumes/Backup").enabled);
         assert_eq!(decoded.disk_settings("/").warn_percent, Some(85));
@@ -916,6 +1065,55 @@ mod tests {
             Some(disk_note.clone())
         );
         assert_eq!(decoded.notes_for(&NoteSubject::target("rust-target")).len(), 1);
+    }
+
+    /// Notes in `config.toml` from an older version move to `notes.toml` once, without
+    /// loss; later settings saves do not rewrite `notes.toml`.
+    #[test]
+    fn notes_move_out_of_config_once() {
+        let path = temp_config_path("notes-migrate");
+        let mut old = AppConfig::with_presets(false);
+        for i in 0..3 {
+            old.add_note(
+                NoteSubject::target("rust-target"),
+                NoteKind::History,
+                format!("cleanup {i}"),
+                String::new(),
+                "agent:test".into(),
+                false,
+            );
+        }
+        // The old format: notes inline in config.toml.
+        #[derive(Serialize)]
+        struct Old<'a> {
+            #[serde(flatten)]
+            cfg: &'a AppConfig,
+            notes: &'a [Note],
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, toml::to_string_pretty(&Old { cfg: &old, notes: &old.notes }).unwrap())
+            .unwrap();
+
+        let loaded = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.notes, old.notes);
+        assert!(!fs::read_to_string(&path).unwrap().contains("[[notes]]"));
+        assert!(notes_path(&path).is_file());
+
+        let before = fs::read_to_string(notes_path(&path)).unwrap();
+        update_config_at(&path, AppConfig::default, |c| c.alert_cooldown_minutes += 1).unwrap();
+        assert_eq!(fs::read_to_string(notes_path(&path)).unwrap(), before);
+        let again = AppConfig::try_load_existing_from(&path).unwrap().unwrap();
+        assert_eq!(again.notes.len(), 3);
+
+        // A note change writes notes.toml and leaves config.toml alone.
+        let settings = fs::read_to_string(&path).unwrap();
+        update_config_at(&path, AppConfig::default, |c| {
+            c.notes.pop();
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), settings);
+        assert_eq!(AppConfig::load_from(&path).notes.len(), 2);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
