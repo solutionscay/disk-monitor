@@ -203,6 +203,14 @@ pub struct Note {
     pub pinned: bool,
 }
 
+impl Note {
+    /// A standing note stays true until someone changes it: every pinned note and every
+    /// kind but `history`. History notes are a log; they are read on demand.
+    pub fn is_standing(&self) -> bool {
+        self.pinned || self.kind != NoteKind::History
+    }
+}
+
 impl AppConfig {
     /// Effective settings for a disk: its override entry, or the globals.
     pub fn disk_settings(&self, mount_point: &str) -> DiskSettings {

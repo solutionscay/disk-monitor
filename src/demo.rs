@@ -85,15 +85,6 @@ pub fn config() -> AppConfig {
         12,
     );
     note(
-        NoteSubject::target("rust-target"),
-        NoteKind::History,
-        "Cleaned 9 projects, reclaimed 22.4 GB",
-        "Kept atlas and harbor-api: active this week.",
-        "agent:sc-disk-cleanup",
-        false,
-        12,
-    );
-    note(
         NoteSubject::target("containers"),
         NoteKind::Warning,
         "Do not prune volumes",
@@ -111,6 +102,85 @@ pub fn config() -> AppConfig {
         false,
         21,
     );
+    // A long history, as agents leave one `history` note after each cleanup.
+    let rust_history: &[(&str, &str, i64)] = &[
+        ("Cleaned 4 projects, reclaimed 8.1 GB", "ledger-rs, tiny-renderer, old-cli, wasm-demo. Kept atlas.", 2),
+        ("Cleaned 9 projects, reclaimed 22.4 GB", "Kept atlas and harbor-api: active this week.", 12),
+        ("Cleaned 3 projects, reclaimed 5.6 GB", "Only idle projects; atlas was mid-build.", 19),
+        ("Cleaned 6 projects, reclaimed 14.0 GB", "", 27),
+        ("Skipped: all projects active", "Release week. Asked again after the release.", 33),
+        ("Cleaned 5 projects, reclaimed 11.2 GB", "", 41),
+        ("Cleaned 7 projects, reclaimed 17.9 GB", "harbor-api rebuilt in 4 min afterwards.", 52),
+        ("Cleaned 2 projects, reclaimed 3.3 GB", "", 60),
+        ("Cleaned 8 projects, reclaimed 19.5 GB", "First run with the 30-day idle rule.", 71),
+        ("Cleaned 4 projects, reclaimed 9.0 GB", "", 83),
+        ("Cleaned 6 projects, reclaimed 12.7 GB", "", 96),
+        ("Cleaned 3 projects, reclaimed 6.4 GB", "", 110),
+        ("Cleaned 5 projects, reclaimed 10.8 GB", "", 124),
+        ("Cleaned all target/ folders, reclaimed 31.2 GB", "Before the OS upgrade. Everything rebuilt.", 140),
+    ];
+    for (title, body, days) in rust_history {
+        note(
+            NoteSubject::target("rust-target"),
+            NoteKind::History,
+            title,
+            body,
+            "agent:sc-disk-cleanup",
+            false,
+            *days,
+        );
+    }
+    let system_history: &[(&str, &str, &str, i64)] = &[
+        ("Disk back to 71% after cleanup", "Rust targets, dangling images, Trash.", "agent:sc-disk-cleanup", 2),
+        ("Disk back to 74% after cleanup", "", "agent:sc-disk-cleanup", 12),
+        ("Moved 120 GB of footage to Archive", "Done by hand.", "user", 26),
+        ("Disk back to 69% after cleanup", "", "agent:sc-disk-cleanup", 41),
+        ("Emptied Trash, 14 GB", "", "user", 58),
+        ("Disk back to 72% after cleanup", "", "agent:sc-disk-cleanup", 71),
+        ("Removed old Xcode simulators, 38 GB", "", "user", 102),
+    ];
+    for (title, body, author, days) in system_history {
+        note(NoteSubject::disk("/"), NoteKind::History, title, body, author, false, *days);
+    }
+    for (title, days) in [
+        ("Pruned dangling images, 6.2 GB", 2),
+        ("Pruned dangling images, 4.8 GB", 12),
+        ("Pruned dangling images, 9.1 GB", 41),
+        ("Pruned dangling images, 3.0 GB", 71),
+    ] {
+        note(
+            NoteSubject::target("containers"),
+            NoteKind::History,
+            title,
+            "Volumes left alone.",
+            "agent:sc-disk-cleanup",
+            false,
+            days,
+        );
+    }
+    note(
+        NoteSubject::target("node-modules"),
+        NoteKind::Info,
+        "old-landing is kept for reference",
+        "Its node_modules can go; the source stays.",
+        "user",
+        false,
+        44,
+    );
+    for (title, days) in [
+        ("Removed node_modules in 3 idle projects, 2.9 GB", 12),
+        ("Removed node_modules in 2 idle projects, 1.7 GB", 52),
+    ] {
+        note(
+            NoteSubject::target("node-modules"),
+            NoteKind::History,
+            title,
+            "",
+            "agent:sc-disk-cleanup",
+            false,
+            days,
+        );
+    }
     note(
         NoteSubject::target("xdg-cache"),
         NoteKind::Decision,
